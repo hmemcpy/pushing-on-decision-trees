@@ -24,7 +24,13 @@ scala-cli run . -- --bonus      # four more recursion schemes
 
 ## Should I get a notification?
 
-Here's my entire [notification policy](src/Slack.scala), such as it is. Each row describes one path. A dash means the setting doesn't matter on that path.
+Here's the diagram that got me started. I came across it in [*Reducing Slack’s memory footprint*](https://slack.engineering/reducing-slacks-memory-footprint/) on the Slack Engineering blog.
+
+[![Slack’s flowchart for deciding whether to notify a user about a message, including muted channels, thread subscriptions, Do Not Disturb and notification preferences](https://d34u8crftukxnk.cloudfront.net/slackpress/prod/sites/7/0_PV_09olld6K1l8jQ.png)](https://d34u8crftukxnk.cloudfront.net/slackpress/prod/sites/7/0_PV_09olld6K1l8jQ.png)
+
+Notice what happens if you override Do Not Disturb. You end up back on the same path as somebody who didn't have it turned on in the first place. So, strictly speaking, I've already got myself a graph.
+
+I'll take a few of those decisions and write them down as paths. I'll leave out thread subscriptions, for instance, so in [my little policy](src/Slack.scala) muting a channel is enough to suppress a notification. A dash means the setting doesn't matter on that path.
 
 | Muted | DnD | Override | Channel preference | Mentioned | Outcome |
 |---|---|---|---|---|---|

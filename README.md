@@ -10,7 +10,7 @@ There, I've saved you the trouble of reading the rest of this README :)
 
 That idea sat in the back of my head for years, except I'd never actually worked out how to get from Slack's diagram to a `hylo` - until now. I wanted to sit down, model Slack's notifications in Scala, and see if a `hylo` actually falls out of it. Along the way, the same machinery ended up running an Akinator-style guessing game with pure scripted tests, incrementally assembling a policy from individual paths with structural sharing, and pruning a Titanic survival classifier.
 
-One more thing. Having gone to all this trouble to build a tree, I'd like to be able to get rid of it. We'll end up with a tagless final version of the Slack policy that I can run directly. Can I still get the tree back?
+One more twist: after going to all the trouble of building a decision tree, we'll also see how to get rid of it again - landing on a tagless final Slack policy we can run directly, and checking whether we can still recover the tree and a Decisions4s table whenever we want them.
 
 ### Before we start
 
@@ -72,13 +72,13 @@ def notifyUser(f: Facts): Boolean =
   available(f) && relevant(f)
 ```
 
-There. That was considerably less work than I anticipated. Where's my tree, though?
+There - that was a lot less work than I expected. Except... where's our tree?
 
 ### Can I have my expression back?
 
-Suppose I'd like to draw the diagram from my code. I can call `available` with as many combinations of facts as I like, but all I'm ever going to get back is `true` or `false`. I'd quite like to get my hands on the expression that produced it.
+Suppose we want to draw the flowchart straight from the code. We can call `available` with as many `Facts` as we want, and all we'll ever get back is `true` or `false`. What we really want is our hands on the *expression* that produced that answer.
 
-What went into `available`? Three variables, two negations, an `&&` and an `||`. Throw in the two Boolean literals for good measure and we have ourselves a little language.
+Look at what went into `available`: three variables, two negations, an `&&`, and an `||`. Toss in the two Boolean literals for completeness, and we have a tiny expression language:
 
 ```scala
 enum Expr:
@@ -93,7 +93,7 @@ import Expr.*
 val available = And(Not(Var("muted")), Or(Not(Var("dnd")), Var("overrideDnD")))
 ```
 
-Great. Now how do I get my `Boolean` back? Well, somebody has to tell me what the variables mean. Let's pass in a function that does just that.
+Great. Now how do we get our `Boolean` back? Somebody has to tell us what each variable means, so we pass in a lookup function:
 
 ```scala
 def evaluate(e: Expr, env: String => Boolean): Boolean = e match
@@ -104,11 +104,11 @@ def evaluate(e: Expr, env: String => Boolean): Boolean = e match
   case Or(a, b)  => evaluate(a, env) || evaluate(b, env)
 ```
 
-Hang on a minute. I've seen this code before!
+Wait a second - we've seen this code before!
 
-In his excellent talk [*The Interpreter Pattern Revisited*](https://www.youtube.com/watch?v=hmX2s3pe_qk), Rúnar Bjarnason digs up the Interpreter pattern from the Gang of Four book and implements almost this exact language. Remember the `Context` you had to pass to `interpret`? All that's left of it here is `env`.
+In his excellent talk [*The Interpreter Pattern Revisited*](https://www.youtube.com/watch?v=hmX2s3pe_qk), Rúnar Bjarnason pulls out the Gang of Four Interpreter pattern and builds almost this exact language. Remember the `Context` object you had to thread into `interpret`? All that's left of it here is `env`.
 
-There's a particularly nice bit in Rúnar's talk. Suppose I'd like to use `available` and `relevant` as variables in a larger expression and substitute their definitions later.
+Here's a great move from Rúnar's talk. Suppose we want to treat `available` and `relevant` as variables inside a larger expression and substitute their definitions later:
 
 ```scala
 val notifications = And(Var("available"), Var("relevant"))
@@ -121,14 +121,14 @@ def replace(e: Expr, env: String => Expr): Expr = e match
   case Or(a, b)  => Or(replace(a, env), replace(b, env))
 ```
 
-Why on earth am I using strings? Here comes Rob's trick. Abstract over the thing that changes. Let `Expr[V]` have variables of type `V`. I can even replace the names in my original expression with variables of a *different* type.
+Why on earth are we hardcoding `String` for variable names? Time for Rob's trick: abstract over the thing that changes. Give `Expr[V]` variables of type `V`, and `replace` can even swap variables of one type for expressions over a *different* type:
 
 ```scala
 // Signature after abstracting over the variables
 def replace[A, B](e: Expr[A])(env: A => Expr[B]): Expr[B]
 ```
 
-Does the type of `env` ring a bell? Rename `replace` to `flatMap`. What's `pure`? It's `Var`! Now take `Var` out of the language and abstract over the recursive occurrences of `Expr` in the remaining constructors.
+Recognize that signature? Rename `replace` to `flatMap`, and `Var` is `pure`! Pull `Var` out of the algebra and replace the recursive `Expr` slots with a type parameter `R`:
 
 ```scala
 enum BoolAlg[+R]:
@@ -140,11 +140,11 @@ enum BoolAlg[+R]:
 type Expr[V] = Free[BoolAlg, V]
 ```
 
-That's where Rúnar takes us. At each step we're either looking at a variable (`Free.pure`), or at one layer of Boolean operations whose children are expressions (`Free.roll`). To get that layer back, Cats gives us `resume`. We need a `Functor[BoolAlg]` for that - it just maps over the operands. Try substituting for a variable in `Lit(false)`. There isn't one! That's why the literal lives in `BoolAlg` and the variable goes in `pure`.
+That's where Rúnar lands us. At each step we either have a variable (`Free.pure`) or one layer of Boolean operators wrapping subexpressions (`Free.roll`). Cats gives us `resume` to peel off that layer (using a `Functor[BoolAlg]` that maps over the operands). Notice why `Lit` belongs in `BoolAlg` while variables go in `pure`: try substituting a variable inside `Lit(false)` - there's nothing to substitute!
 
 ### It's the wrong tree!
 
-I wanted to draw Slack's flowchart. Let's draw just the `available` bit, next to the expression I actually got.
+We set out to draw Slack's flowchart. Put the expression tree we just built next to the `available` slice of Slack's diagram:
 
 ```text
              And                         Muted?
@@ -162,11 +162,11 @@ I wanted to draw Slack's flowchart. Let's draw just the `available` bit, next to
                                                 false      true
 ```
 
-Look at `Muted`. It was a leaf on the left. On the right it's the root! And what happened to `And`?
+Look at `Muted`. On the left it's buried at a leaf; on the right it's the root! And where did `And` go?
 
-Well, `a && b` is just `if a then b else false`. Similarly, `a || b` is `if a then true else b`. The operators tell me *where to go next* once I've answered a question. If the channel is muted, I won't even bother checking DnD.
+Think about what `a && b` actually means: `if a then b else false`. Same for `a || b`: `if a then true else b`. The Boolean operators tell us *which question to ask next* once we know the current answer. If the channel is muted, we never even bother checking DnD.
 
-For a yes/no question I could store two subtrees, one for each answer. Or, equivalently, a function `Boolean => Tree`. Except one of our questions, "What are the user's notification preferences for this channel?", returns a `Preference`. Let's call each question a `Fact[A]`, where `A` is the type of answer we expect back.
+For a yes/no question we could store two subtrees - or equivalently, a function `Boolean => Tree`. Except one of our questions, "What are the user's notification preferences for this channel?", returns a `Preference`. Let's model each question as a `Fact[A]`, where `A` is the type of answer we expect back:
 
 ```scala
 enum Fact[A]:
@@ -184,9 +184,9 @@ enum Tree:
   case Node[X](question: Fact[X], next: X => Tree) extends Tree
 ```
 
-I can now write `Node(Muted, muted => ...)`. Except I'm rather fond of the fact that I could write `available && relevant`. How do I compose two of these trees?
+Now we can write `Node(Muted, muted => ...)`. Except I really liked being able to write `available && relevant`! How do we compose two of these decision trees?
 
-At a `false` leaf of `available` I'm done. At a `true` leaf I'd like to carry on with `relevant`. I need a function `Boolean => Tree`. And there's another reason to abstract over that `Boolean`. What if I want a tree that simply asks `Channel` and returns the answer? I'll need a `Preference` at the leaf. While we're at it, what's Slack-specific about the questions?
+At a `false` leaf of `available`, we stop. At a `true` leaf, we continue into `relevant`. That takes a function `Boolean => Tree`. And there's a second reason to abstract over `Boolean`: what if we want a tiny tree that just asks `Channel` and returns the `Preference`? While we're at it, nothing about this structure is specific to Slack either:
 
 ```scala
 enum Tree[Q[_], A]:
@@ -203,7 +203,7 @@ extension [Q[_], A](tree: Tree[Q, A])
     case Node(q, next) => Node(q, x => next(x).flatMap(f))
 ```
 
-There's that signature again! Rúnar replaced *variables* with expressions. We replace *outcomes* with decisions. And `Node(q, next)` is just `ask(q).flatMap(next)`. We can use Cats' `Free` again, this time with `Free.liftF(q)` for `ask(q)` and `Free.pure(a)` for `Leaf(a)`.
+There's that exact signature again! Rúnar's `flatMap` substituted *variables* with expressions; ours substitutes *outcomes* with follow-up decisions. And `Node(q, next)` is literally `ask(q).flatMap(next)`. So we're right back to Cats' `Free` - this time with `Free.liftF(q)` for `ask(q)` and `Free.pure(a)` for `Leaf(a)`:
 
 ```scala
 type Program[A] = Free[Fact, A]
@@ -211,7 +211,7 @@ type Program[A] = Free[Fact, A]
 
 ### Can we interpret one tree into the other?
 
-We already have an interpreter. Go back to `evaluate`. What's changed? Looking up a variable now gives me a *program* returning a `Boolean`. For `Muted` I'll just take the answer as is. For `Channel` I need to ask whether the answer was `Everything`.
+We already know how to evaluate an `Expr`. Look back at `evaluate` - what changed? Now looking up a variable gives us a `Program[Boolean]`. For `Muted` we keep the boolean as-is; for `Channel` we test whether it equals `Preference.Everything`:
 
 ```scala
 case class Test[A](question: Fact[A], accepts: A => Boolean)
@@ -222,7 +222,7 @@ val everything = Test(Channel, _ == Preference.Everything)
 type E = Expr[Test[?]]
 ```
 
-Let's give `Var`, `And`, `Or` and `Not` some slightly more convenient syntax. Each variable is a test, and each operator adds a layer of `BoolAlg`.
+Let's add a bit of syntax for variables and operators so the expression reads cleanly again:
 
 ```scala
 import BoolAlg.*
@@ -239,7 +239,7 @@ val relevant = atom(everything) || atom(Test(DirectMessage, identity)) || atom(T
 val notifications = available && relevant
 ```
 
-Now the fun bit. Remember the `if` in `a && b`? Cats calls its monadic equivalent `ifM`. It takes the two alternatives by name. That's exactly what we want!
+Now for the fun part. Remember the `if` inside `a && b`? Cats calls the monadic version `ifM`, and it takes both branches by name - which is exactly what we need for short-circuiting:
 
 ```scala
 def compile(expr: E): Program[Boolean] =
@@ -258,9 +258,9 @@ def compile(expr: E): Program[Boolean] =
 val slackProgram = compile(notifications)
 ```
 
-Follow the `And` in `available`. If `Muted` returns `true`, `Not` turns it into `false` and `ifM` takes the `Free.pure(false)` branch. Neither `InDnD` nor `Channel` gets asked. There's the right-hand tree, and I didn't have to wire up a single `Node` by hand.
+Trace the `And` in `available`: if `Muted` comes back `true`, `Not` flips it to `false`, and `ifM` immediately takes `Free.pure(false)`. Neither `InDnD` nor `Channel` is ever asked. That's the right-hand tree, without wiring a single `Node` by hand!
 
-To run it I need the equivalent of `env` for *any* `Fact[A]`. In Cats that's a natural transformation, `Fact ~> Id`.
+To run `slackProgram`, we need the equivalent of `env` for *any* `Fact[A]`. In Cats, that's a natural transformation: `Fact ~> Id`.
 
 ```scala
 def reader(f: Facts): Fact ~> Id =
@@ -281,7 +281,7 @@ val notifyMe: Boolean = slackProgram.foldMap(readFacts) // false
 
 Okay, `false` answers *whether* I got a notification. What anyone debugging a silent Slack channel actually wants to know is *why* Slack landed on `false`.
 
-I could go back to `compile` and thread a log through every recursive call. Wait - who actually answers every question in our program? `readFacts` does! Instead of changing the tree or writing a new runner, what if our interpreter keeps a log of every question it answers?
+We could go back to `compile` and thread a log through every recursive call. Wait - who actually answers every question in our program? `readFacts` does! Instead of changing the tree or writing a new runner, what if our interpreter keeps a log of every question it answers?
 
 Enter `cats.data.Writer`:
 
@@ -312,20 +312,20 @@ Pause and look at what just happened. Previously, `foldMap(readFacts)` gave us a
 
 ## Do we have to build the tree?
 
-We've gone to a fair amount of trouble to describe a decision just so we can take it apart again. I'd like to keep the option of inspecting it. I'd also quite like to avoid allocating two lots of syntax every time somebody sends me a message.
+We just went to a lot of trouble to build two layers of syntax trees just so we could tear them back down on every message. We want to *keep* the ability to inspect the tree, without paying for two AST allocations every time someone posts in `#general`.
 
-Alexander Konovalov [does something rather neat towards the end of his talk](https://www.youtube.com/watch?v=q_xPKaAcWtI&t=3750s). Let's write down what it takes to run `slackProgram`.
+Alexander Konovalov [shows a slick move toward the end of his talk](https://www.youtube.com/watch?v=q_xPKaAcWtI&t=3750s). Write down the signature of running `slackProgram`:
 
 ```scala
 def policy[F[_]: Monad](ask: Fact ~> F): F[Boolean] =
   slackProgram.foldMap(ask)
 ```
 
-That's the tagless final signature! Admittedly I've cheated somewhat. There's still a `slackProgram` sitting right there. Can I get rid of it?
+That's the tagless final signature! Okay, that's cheating a little - `slackProgram` is still hiding inside the body. Can we drop it?
 
-Go back to `compile`. The only two things tying the *result* to `Free` were `Free.liftF` and `Free.pure`. I have `ask` for the former and `Monad[F].pure` for the latter. In other words, `interpret(expr)(ask)` is the same recursion as `compile`, with `test(t)` now returning `ask(t.question).map(t.accepts)` and each `Free.pure(b)` replaced by `b.pure[F]`. I can pick `F` later, and `interpret(expr)(Free.liftK[Fact])` gives me back `compile(expr)`.
+Look back at `compile`. The only two things tying its *output* to `Free` were `Free.liftF` and `Free.pure`. We already have `ask` for the first and `Monad[F].pure` for the second! So `interpret(expr)(ask)` runs the exact same recursion into any `Monad[F]`, with `test(t)` calling `ask(t.question).map(t.accepts)` and `Free.pure(b)` becoming `b.pure[F]`. Pick `F` at the call site - and `interpret(expr)(Free.liftK[Fact])` hands us right back `compile(expr)`.
 
-I can go one better and give the operators themselves the interpretation we just wrote for `And`, `Or` and `Not`.
+We can go one step further and put our short-circuiting `And`, `Or`, and `Not` straight onto any `F[Boolean]`:
 
 ```scala
 extension [F[_]: Monad](a: F[Boolean])
@@ -341,7 +341,7 @@ def policy[F[_]: Monad](ask: Fact ~> F): F[Boolean] =
   available && relevant
 ```
 
-I made `relevant` a `def` for the same reason the right operands are by name. If I'm muted there's no point even calling `ask(Channel)`. These are short-circuiting operations, so swapping the arguments of `&&` can change which questions get asked.
+Notice `relevant` is a `def`, for the same reason the right operands of `&&` and `||` are by-name: if the channel is muted, we never even call `ask(Channel)`. Because these operators short-circuit, reordering the arguments to `&&` can change which questions get asked.
 
 ```scala
 val sent = policy(readFacts)
@@ -349,13 +349,13 @@ val explained = policy(explain(readFacts))
 val recovered: Free[Fact, Boolean] = policy(Free.liftK[Fact])
 ```
 
-So I can go from the initial encoding to the final one and back. And if all I want is the `Boolean` I can skip both trees.
+We can move freely from the initial encoding (`Free`) to the final encoding (`policy`) and back - and when all we want is the `Boolean`, we skip both syntax trees completely.
 
 ### Haven't I written this type before?
 
-I actually added `DirectMessage` while writing this README. I added a `Boolean` to `Facts`. Then I added a `Fact[Boolean]` to `Fact`. Then I had to explain to `reader` that the answer to `DirectMessage` was, oddly enough, `directMessage`.
+I added `DirectMessage` while revising this README. First I added a `Boolean` field to `Facts`. Then I added a `Fact[Boolean]` case to `Fact`. Then I had to explain to `reader` that the answer to `DirectMessage` was - surprise! - `directMessage`.
 
-Put the types next to each other.
+Line those three columns up next to each other:
 
 ```scala
 // the answer          the question              asking it
@@ -363,7 +363,7 @@ Put the types next to each other.
 // Preference          Fact[Preference]          F[Preference]
 ```
 
-What if I abstract over that first column too? `Boolean` is just `Id[Boolean]`, after all.
+What if we abstract over that first column too? `Boolean` is just `Id[Boolean]`, after all:
 
 ```scala
 case class Facts[F[_]](
@@ -376,7 +376,7 @@ case class Facts[F[_]](
 )
 ```
 
-This is called *higher-kinded data* (HKD). `Facts[Id]` is the original case class. `Facts[Fact]` is a record of questions! And given a `Fact ~> F`, I can fill in each field with the result of asking its question. Going the other way, given a `Facts[F]` I can look up any field and get back an `F[A]`.
+That's *higher-kinded data* (HKD). `Facts[Id]` is our original case class. `Facts[Fact]` is a record of questions! Given any `Fact ~> F`, we can populate every field with the result of asking its question; going the other way, given a `Facts[F]`, any question picks out its `F[A]`:
 
 ```scala
 def fields[F[_]](ask: Fact ~> F): Facts[F] =
@@ -384,11 +384,11 @@ def fields[F[_]](ask: Fact ~> F): Facts[F] =
         ask(DirectMessage), ask(Mention))
 ```
 
-Which is all very nice, except I've now written down `DirectMessage` a *fourth* time.
+Which is neat, except we've now typed `DirectMessage` a *fourth* time.
 
 ### Can we derive the questions?
 
-What exactly is `Channel`? Give it a `Facts[F]` and it'll pick out the `F[Preference]`. That's a typed field selector. As it happens, [Decisions4s](https://business4s.org/decisions4s/docs/) already knows how to derive these selectors. Add `derives HKD` to `Facts` and we get to do this.
+Pause and ask what `Channel` really is. Give it a `Facts[F]` and it pulls out the `F[Preference]` - it's just a typed field selector! As it turns out, [Decisions4s](https://business4s.org/decisions4s/docs/) already knows how to derive those selectors. Slap `derives HKD` on `Facts` and we get:
 
 ```scala
 import decisions4s.HKD
@@ -406,9 +406,9 @@ def fields[F[_]](ask: Fact ~> F): Facts[F] =
   HKD[Facts].construct[F]([A] => (field: Fact[A]) => ask(field.extract(q)))
 ```
 
-Why `field.extract(q)`? `construct` hands me fresh selectors each time. Later I'll compare two questions when joining paths, so I want the same `q.muted` every time. The Scala version puts these operations on a `Schema[D]` and wraps each selector in a `schema.Question[A]` so I can't mix questions from two different schemas. We'll use it again on the Titanic.
+Why `field.extract(q)` instead of passing `field` directly? Because `construct` allocates fresh `FieldUtils` instances every time it runs. Later we'll compare questions for equality when merging paths, so we always want the exact same canonical `q.muted`. In the runnable code, [`Schema[D]`](src/Schema.scala) wraps each selector in a path-dependent `schema.Question[A]` (so you can't mix questions from two schemas, and `toString` prints `muted` instead of an anonymous class name) and also gives us `schema.all` in declaration order. We'll reuse it on the Titanic too.
 
-And now, finally, here's the policy.
+And now, finally, here's the policy:
 
 ```scala
 def policy[F[_]: Monad](ask: Facts[F]): F[Boolean] =
@@ -423,13 +423,13 @@ val (steps, sent) = policy(fields(explain(readFacts))).run
 val slackProgram = policy(fields(Free.liftK[Fact]))
 ```
 
-Scroll back up to the first implementation of `notifyUser`. I've acquired a `map` :)
+Scroll back up to our very first `notifyUser`. We barely changed a thing - we just picked up a `.map`, and for `Id` we can even call `policy(facts)` directly with no `reader` or `fields` at all! (One honest note on `fields`: populating a strict `Facts[F]` calls `ask` once per field upfront, which is free when `facts` is already in memory or `F` suspends effects like `Eval`, `IO`, or `Free`; if you have an expensive eager `Fact ~> Id` that must not run on skipped branches, stick to `Fact ~> F` or `Free`.)
 
 ### What were those dashes in the table?
 
-I said a dash meant I didn't care what the answer was. That's a predicate! One that always returns `true`. What if I filled the very same record with *predicates*?
+Earlier we said a dash (`–`) meant "we don't care what the answer is". Wait - that's just a predicate that always returns `true`! What if we fill the exact same `Facts` record with *predicates* instead of values?
 
-Decisions4s calls a predicate on a single column a `UnaryTest`. Here's our complete policy again, this time written as a decision table. Start with a row of dashes and fill in only the columns we care about.
+Decisions4s calls a single-column predicate a `UnaryTest`. Here's our full policy written as a decision table - start from a row of all dashes (`any`) and override only the columns each rule cares about:
 
 ```scala
 import decisions4s.{DecisionTable, HitPolicy, LiteralShow, OutputValue, Rule, it}
@@ -454,9 +454,9 @@ val ordered = DecisionTable[Facts, Out, HitPolicy.First](List(
 assert(ordered.evaluateFirst(facts).output.map(_.decision) == Some(sent))
 ```
 
-Order matters here. If I'm mentioned in a muted channel, two perfectly good rules disagree about whether to notify me. `First` picks the first match. Our original five rows were disjoint, and in a few cases none of them matched at all. We'll come back to those.
+Rule order matters here: if I'm mentioned in a muted channel, two valid rules disagree, and `HitPolicy.First` picks the earlier one. Our original five rows were disjoint, with a few uncovered gaps left open - we'll come back to those in a moment.
 
-So far I've managed to get a decision, a trace and a decision table out of this exercise. Whatever happened to that `hylo`?
+So far we've pulled a decision, an audit trace, and a Decisions4s table out of this exercise without a single recursion scheme. Whatever happened to that `hylo`?
 
 ## Is your character a musician?
 
@@ -625,9 +625,9 @@ given Finite[Preference] = Finite(Preference.values.toVector)
 given (Fact ~> Finite) = reader(HKD.gatherGivens[Facts, Finite])
 ```
 
-There goes `reader` again. `gatherGivens` fills each field with the `Finite` instance for its type. In the source I've taken this one step further. Scala 3's `Mirror.SumOf` lists the cases in declaration order and `ValueOf` gives me the value of each singleton case. So I can just write `enum Preference derives Finite`, and likewise for `Answer`. A case with arguments would need its own enumeration.
+There goes `reader` again! `HKD.gatherGivens` fills each field with the `Finite` instance for its type. In the runnable source we take this one step further: Scala 3's `Mirror.SumOf` lists enum cases in declaration order and `ValueOf` grabs each singleton value, so we can just write `enum Preference derives Finite` (and the same for `Answer`). Any case with arguments would still need its own explicit enumeration.
 
-Akinator has only one kind of question, parameterized by the attribute. There's very little to be gained from introducing a record here.
+Akinator only has one question shape (`Observe(attribute)`), so introducing an HKD record there wouldn't buy us much:
 
 ```scala
 given (Question ~> Finite) with
@@ -635,7 +635,7 @@ given (Question ~> Finite) with
     case Question.Observe(_) => summon[Finite[Answer]]
 ```
 
-We only need this interpreter when we want to inspect the alternatives. I can happily run a `Free` program that asks for my name without first enumerating all possible strings.
+Notice we only need this `Finite` interpreter once we want to inspect *all* branches - you can still run a `Free` program that asks for a free-text username without enumerating every possible string first.
 
 Now we can turn the opaque function `X => R` into an explicit table of `(answer, child)` pairs! Each branch carries its own existential answer type `X`, and mapping over a `Branch` transforms the children while keeping the question and edge labels intact:
 
@@ -676,9 +676,9 @@ type Model = Tree[Fact, Boolean]
 
 `Leaf(a)` is `Free.pure(a)`, wrapping a branch of children is `Free.roll(branch)`, and `tree.resume.swap` peels off one layer as a `View`.
 
-Now here's a fun question. Can we recover this inspectable tree directly from the `Free` programs we *already* wrote? Well, we know how to interpret a program into any monad. And what's `Tree`? A monad!
+Now here's a fun question: can we recover this inspectable tree directly from the `Free` programs we *already* wrote? We know how to interpret a program into any monad - and what is `Tree`? A monad!
 
-What do I have to hand to `foldMap`? A way to turn a single question into a tree returning its answer. We wrote this once before, in `ask`. This time I'll give each possible answer a branch pointing to itself. The program's own continuations take care of wiring up the rest of the tree.
+All `foldMap` asks for is a way to turn a single question into a one-level `Tree` returning its answer. Just like `ask` earlier, except now we tabulate every possible answer pointing back to itself, and let the program's own continuations wire up the rest of the tree:
 
 ```scala
 def branch[Q[_]](using Q ~> Finite): Q ~> ([A] =>> Tree[Q, A]) =
@@ -706,14 +706,14 @@ val (taken, checked) = run(slackTree)(explain(readFacts)).run
 assert(taken == steps && checked == Right(sent))
 ```
 
-Which begs the question, why go through `Free[Fact, Boolean]` at all if we already know we want the tree? Back in Slack, use the `Test`s built from the derived fields (`q.muted` for `Muted`, `q.preference` for `Channel` and so on). Here's what we get.
+Which raises a fair question: why pass through `Free[Fact, Boolean]` at all if we already know we want the explicit tree? Plug `branch[Fact]` straight into our Slack expression or tagless final policy (using the derived `q.muted`, `q.preference`, etc.):
 
 ```scala
 val fromExpression = interpret(notifications)(branch[Fact])
 val fromPolicy     = policy(fields(branch[Fact]))
 ```
 
-That's the trip from the left-hand picture to the right-hand one. The first line interprets Rúnar's syntax, the second starts with the tagless final policy. Both give us the same ten paths, including the order of the questions. We check that order because returning the right `Boolean` would be a pretty lousy test of short-circuiting.
+That's the whole trip from the left-hand expression tree to the right-hand flowchart! The first line interprets Rúnar's syntax directly; the second starts from the tagless final policy. Both produce the exact same ten paths, including the order of questions - which we explicitly assert, since checking only the final `Boolean` would be a pretty lousy test of short-circuiting.
 
 ### Unfold the tree
 
@@ -1055,7 +1055,7 @@ Note that these are ordered paths: you can insert them in any order, as long as 
 
 ### Can I get the table back?
 
-I started with five rows and built a tree. How do I hand those rows to Decisions4s? Fold the tree into paths. A covered leaf gives me a row with no conditions, a hole gives me no rows, and on the way back up I prepend the question and the answer written on each edge.
+We started with five rows and built a tree. How do we export that tree back to Decisions4s? Fold it into paths! Every covered leaf becomes a row with no conditions yet, every hole drops out, and on the way back up we prepend each edge's question and answer:
 
 ```scala
 val rows = routes(Slack.program)   // the five-path Slack policy
@@ -1063,13 +1063,13 @@ val table = Slack.table(rows)
 val result = table.evaluateSingle(facts).output.map(_.map(_.decision))
 ```
 
-Here `facts` still has DnD on and no override, so `result` is `Right(Some(false))`.
+Since `facts` still has DnD on and no override, `result` is `Right(Some(false))`.
 
-The trick in `Slack.table` is to fill a `Facts[UnaryTest]` using `fields`. If the path answered the question, test for equality with that answer. Otherwise use `it.catchAll`. There's our dash! This translation assumes a fixed answer per field and at most one occurrence of each question on a path. We reject repeated questions and answers outside the declared domain.
+Inside `Slack.table`, we build a `Facts[UnaryTest]` using `fields`: if the path answered that question, test equality against that answer; otherwise drop in `it.catchAll` - our dash! This assumes read-once paths with valid domain answers, so `Tables.single` rejects repeated questions and out-of-domain values upfront.
 
-I don't want rule order to hide a mistake in the exported table. With `HitPolicy.Single`, two matching rows are an error. A missing row gives me `Right(None)` and an explicit "don't notify" gives me `Right(Some(false))`. As a test, we sneak in a duplicate muted row and check that every muted input is rejected.
+Here we don't want rule order hiding a bug in the exported table, so we use `HitPolicy.Single`: two matching rows become an error (`Left`), a hole becomes `Right(None)`, and an explicit "don't notify" stays `Right(Some(false))`. Our checks even sneak in a duplicate muted row to make sure every muted input is rejected.
 
-The table tells me *what* to decide given the facts. It doesn't tell me which question to ask first. Try swapping the DnD and muted columns. You haven't changed the table's answer, but you certainly could change my `Writer` log if you tried to reconstruct the tree that way.
+Notice what a table gives up compared to a tree: the table tells you *what* to decide given all the facts, not *which question to ask first*. Swap the DnD and muted columns and the table's output doesn't budge - yet reconstructing a tree in that order would completely change our `Writer` trace.
 
 ## Will it float?
 
@@ -1107,7 +1107,7 @@ type Model = Tree[Question, Prediction]
 type L[R] = View[Question, Prediction, R]
 ```
 
-`q.ticket.extract(passenger)` gives me the ticket class. The other enums derive `Finite` just like `Ticket`. Unlike Slack, we don't know the branches ahead of time. Our seed is a `Training` state: the labeled rows left at this node, the unused feature questions, and a fallback label in case a branch ends up empty:
+`q.ticket.extract(passenger)` pulls out the ticket class, the other enums derive `Finite` just like `Ticket`, and `schema.all` gives us all six questions in declaration order without repeating the field names. Unlike Slack, we don't know the branches ahead of time. Our seed is a `Training` state: the labeled rows left at this node, the unused feature questions, and a fallback label in case a branch ends up empty:
 
 ```scala
 case class Training(rows: Vector[Example], remaining: Vector[Question[?]], fallback: Label)
@@ -1234,7 +1234,7 @@ Keep in mind this is a single split with some real modeling choices baked in. Th
 
 ### Who wrote these ten rules?
 
-We've picked a tree with ten leaves. I wonder what the rules look like? We already know how to turn a path into a Decisions4s rule. The only difference is what we put at the end of the row. A Titanic leaf has a prediction and the training counts. I'll keep the label.
+We landed on a 10-leaf tree. Let's see what those ten rules actually say! We already know how to export paths into a Decisions4s table - the only difference is what sits at the leaf. A Titanic leaf holds both a label and training counts, so we project just the label:
 
 ```scala
 import Tables.given  // render enum values as literals
@@ -1243,7 +1243,7 @@ val rows = cata(pruned)(collectPaths[Question, Prediction, Label](p => Vector(p.
 val table = Tables.single(schema, "Survival")(rows, HKD.gatherGivens[Passenger, LiteralShow])
 ```
 
-Here's what `MarkdownRenderer.render(table)` gives us.
+Here's what `MarkdownRenderer.render(table)` prints:
 
 |(I) sex|(I) age|(I) ticket|(I) family|(I) cabin| (I) port  |(O) decision|
 |-------|-------|----------|----------|---------|-----------|------------|
@@ -1258,13 +1258,13 @@ Here's what `MarkdownRenderer.render(table)` gives us.
 | Male  | Adult |    -     |    -     |    -    |     -     |    Died    |
 | Male  | Elder |    -     |    -     |    -    |     -     |    Died    |
 
-Look at the `family` and `cabin` columns. All dashes! Whatever use the original tree made of those two features, the pruned tree doesn't ask about either of them.
+Look at the `family` and `cabin` columns - all dashes! Whatever use the greedy tree made of those two features, the pruned classifier doesn't look at either of them.
 
-We can check this one exhaustively too. Two sexes, three age brackets, three ticket classes, three family sizes, two answers to the cabin question and three ports give us 324 possible passengers. The ten rules agree with the tree on every one of them, including combinations that never occurred in the data. This checks the translation. How good the predictions are is still a question for the test set.
+We can verify this translation exhaustively too: 2 sexes × 3 age brackets × 3 ticket classes × 3 family sizes × 2 cabin values × 3 ports gives 324 possible passenger profiles. The ten Decisions4s rules agree with the pruned tree on every single one of them, including combinations that never appeared in the CSV. (That verifies the export itself - whether the predictions generalize is still up to the test set.)
 
 Looking back at that `hylo` I wanted to write ten years ago, I'd assumed the whole story was going from a Slack flowchart to a boolean. Instead, trying to ask my son Akinator questions forced the real distinction into the open: following one path through a `Free` program versus exposing every branch as data. What I didn't see coming was using that exact same `hyloM` - this time over a description of an *edit* - to insert policy paths and prune classifiers while leaving untouched subtrees alone.
 
-And I did eventually get my table back. It's just that I wrote the first five rules myself and the last ten came from a CSV file.
+And we did eventually get our table back - it's just that I wrote the first five rules by hand and the last ten came from a CSV file.
 
 ## Running the examples
 

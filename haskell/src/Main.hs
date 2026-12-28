@@ -6,6 +6,7 @@ import System.Environment (getArgs)
 
 main :: IO ()
 main = getArgs >>= \case
-  [] -> Slack.check >> Guessing.check >> Titanic.check
+  [] -> Slack.check False >> Guessing.check >> Titanic.check False
+  ["--tables"] -> Slack.check True >> Guessing.check >> Titanic.check True
   ["--play"] -> Guessing.play Guessing.console >>= print
-  _ -> fail "Usage: cabal run decisions [-- --play]"
+  _ -> fail "Usage: cabal run decisions [-- --tables | --play]"

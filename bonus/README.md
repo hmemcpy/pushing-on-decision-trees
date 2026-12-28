@@ -99,7 +99,7 @@ That's a *zygomorphism*: a main fold that gets to read the results of an auxilia
 * `totalQuestions`'s auxiliary fold already counts holes. Update the main algebra to include `stats.missing` as well - the sum across all seven leaf depths should jump to `24`. Which two paths added `8`?
 * Instrument `grow` inside `compare`. On the first real pruning pass, how many calls do `apo` and `elgot` avoid compared to `bottomUp`? Count calls to `skip` separately too.
 * Write two different summary algebras that both return `Int`. How could you stop a tree built with one from being edited with the other? Try wrapping the annotation in an `opaque type` scoped to a class that owns the algebra.
-* Check out `TestEquality` in [the Haskell insertion code](../haskell/src/Decisions.hs). Our Scala code relies on closed question enums having sensible equality. What evidence would you ask the compiler for if the question family were open?
+* Check out `TestEquality` in [the Haskell insertion code](../haskell/src/Decisions.hs). Our Scala code relies on closed question enums and canonical schema selectors having sensible equality. What evidence would you ask the compiler for if the question family were open?
 
 ## Further reading
 

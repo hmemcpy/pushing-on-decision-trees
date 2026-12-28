@@ -2,13 +2,15 @@ import cats.{Functor, Monad, ~>}
 import cats.free.Free
 import cats.syntax.all.*
 
-/** Rúnar's expression language. flatMap replaces variables, not Boolean results. */
+/** Boolean expression AST built on Free[BoolAlg, V], where flatMap substitutes variables. */
 object Expressions:
+
   enum BoolAlg[+A]:
     case Lit(value: Boolean)
     case And(x: A, y: A)
     case Or(x: A, y: A)
     case Not(x: A)
+
   import BoolAlg.*
 
   given Functor[BoolAlg] with
@@ -19,6 +21,7 @@ object Expressions:
       case Not(x)    => Not(f(x))
 
   type Expr[V] = Free[BoolAlg, V]
+
   def variable[V](v: V): Expr[V] = Free.pure(v)
   def literal[V](b: Boolean): Expr[V] = Free.roll[BoolAlg, V](Lit(b))
 
@@ -27,11 +30,13 @@ object Expressions:
     def &&(b: Expr[V]): Expr[V] = Free.roll[BoolAlg, V](And(a, b))
     def ||(b: Expr[V]): Expr[V] = Free.roll[BoolAlg, V](Or(a, b))
 
-  // A question can have any answer type. Only its predicate has to return Boolean.
+  /** A typed question paired with a Boolean predicate on its answer. */
   final case class Test[Q[_], A](question: Q[A], accepts: A => Boolean):
     def run[F[_]: Functor](ask: Q ~> F): F[Boolean] = ask(question).map(accepts)
 
-  // Keep the right operand by name. A strict fold into Id would look up both sides.
+  /** Short-circuiting monadic interpreter: ifM keeps the right operand by name so
+    * skipped subexpressions never query ask (even in Id).
+    */
   def interpret[Q[_], F[_]: Monad](expr: Expr[Test[Q, ?]])(ask: Q ~> F): F[Boolean] =
     def go(e: Expr[Test[Q, ?]]): F[Boolean] = e.resume match
       case Right(t)       => t.run(ask)

@@ -57,8 +57,7 @@ object Titanic:
   type Model = Tree[Question, Prediction]
   type L[R] = View[Question, Prediction, R]
 
-  val questions: Vector[Question[?]] =
-    Vector(q.sex, q.age, q.ticket, q.family, q.cabin, q.port)
+  val questions: Vector[Question[?]] = schema.all
 
   // --- Greedy training coalgebra ---
 
@@ -218,6 +217,7 @@ object Titanic:
     (training, validation, test)
 
   def check(path: String, checkFixture: Boolean = false, showTable: Boolean = false): Unit =
+    assert(questions == Vector(q.sex, q.age, q.ticket, q.family, q.cabin, q.port))
     val Sample(rows, missingAges, missingPorts) = readSample(path)
     val (training, validation, test) = splitSample(rows)
 

@@ -59,7 +59,7 @@ tree :: Tree Question Guess
 tree = ana step initial
 
 play :: (forall x. Question x -> IO x) -> IO Guess
-play ask = hylo (interpret ask) step initial
+play ask = hylo (interpret (\q -> ask q)) step initial
 
 console :: Question x -> IO x
 console (Observe q) = do
@@ -85,18 +85,18 @@ check = do
       probe :: Bool -> Layer Question Int Bool
       probe True = fork (Observe Real) (\a -> if a == Yes then False else error "forced sibling")
       probe False = leaf 42
-  assertThat "lazy ana/cata" (runIdentity (cata (interpret yes) (ana probe True :: Tree Question Int)) == 42)
-  assertThat "lazy hylo" (runIdentity (hylo (interpret yes) probe True) == 42)
+  assertThat "lazy ana/cata" (runIdentity (cata (interpret (\q -> yes q)) (ana probe True :: Tree Question Int)) == 42)
+  assertThat "lazy hylo" (runIdentity (hylo (interpret (\q -> yes q)) probe True) == 42)
   assertThat "tree shape" (cata counts tree == (349,233,6))
-  assertThat "abstentions" (runIdentity (cata (interpret unknown) tree) == Guess Hetfield (1/6))
+  assertThat "abstentions" (runIdentity (cata (interpret (\q -> unknown q)) tree) == Guess Hetfield (1/6))
   forM_ [minBound .. maxBound] $ \c -> do
     let simulate :: Question x -> Identity x
         simulate (Observe q) = Identity (if likelihood c q >= 0.5 then Yes else No)
-        folded = runIdentity (cata (interpret simulate) tree)
-        fused = runIdentity (hylo (interpret simulate) step initial)
+        folded = runIdentity (cata (interpret (\q -> simulate q)) tree)
+        fused = runIdentity (hylo (interpret (\q -> simulate q)) step initial)
         Guess winner _ = folded
     assertThat "simulated character" (folded == fused && winner == c)
   let Game ps _ = initial
-      Guess who p = runIdentity (cata (interpret yes) tree)
+      Guess who p = runIdentity (cata (interpret (\q -> yes q)) tree)
   assertThat "gain" (abs (score ps Musician - 0.9192068641) < 1e-9)
   printf "Guessing: 349 nodes, 233 leaves. Three yeses: %s, %.2f%%. Lazy sibling checks passed.\n" (show who) (100*p)

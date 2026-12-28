@@ -104,6 +104,7 @@ object Decisions:
 
   // --- Tabulation and evaluation ---
 
+  /** Interpret a single question into a one-level decision tree over its finite domain. */
   def branch[Q[_]](using Q ~> Finite): Q ~> ([A] =>> Tree[Q, A]) =
     new (Q ~> ([A] =>> Tree[Q, A])):
       def apply[A](q: Q[A]): Tree[Q, A] =
@@ -179,7 +180,8 @@ object Decisions:
     }
 
   def compose[Q[_], A, T](paths: Vector[Path[Q, A]])(
-      using space: Q ~> Finite, p: Project[[R] =>> View[Q, Option[A], R], T],
+      using space: Q ~> Finite,
+      p: Project[[R] =>> View[Q, Option[A], R], T],
       e: Embed[[R] =>> View[Q, Option[A], R], T]
   ): Either[Error, T] =
     val empty = e.algebra(Left(None))
@@ -188,7 +190,7 @@ object Decisions:
   def routes[Q[_], A](tree: Policy[Q, A]): Vector[Path[Q, A]] =
     cata(tree)(collectPaths[Q, Option[A], A](_.toVector))
 
-  // The same fold works on annotated trees and can project just the label at a leaf.
+  /** Fold any tree (plain or annotated) into paths, projecting each leaf via `leaf`. */
   def collectPaths[Q[_], V, A](leaf: V => Vector[A]): Algebra[[R] =>> View[Q, V, R], Vector[Path[Q, A]]] =
     type L[R] = View[Q, V, R]
     Algebra[L, Vector[Path[Q, A]]] {

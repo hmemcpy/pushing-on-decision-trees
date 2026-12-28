@@ -1,4 +1,4 @@
-import cats.{Id, Monad, ~>}
+import cats.{Eval, Id, Monad, ~>}
 import cats.free.Free
 import cats.syntax.all.*
 import higherkindness.droste.Coalgebra
@@ -8,8 +8,11 @@ import Schemes.*
 import Slack.{Facts, Fact, Preference, q, reader, fields}
 import Slack.given
 
-/** From a Boolean policy to an expression, then to questions and their interpreters. */
+/** From a Boolean function to an expression AST, Free program, tagless final policy, and explicit tree. */
 object FromSlack:
+
+  // --- Plain function and Boolean expression ---
+
   def notifyUser(f: Facts[Id]): Boolean =
     !f.muted && (!f.dnd || f.overrideDnD) &&
       (f.preference == Preference.Everything || f.directMessage || f.mention)
@@ -22,7 +25,8 @@ object FromSlack:
   lazy val relevant = everything || atom(q.directMessage) || atom(q.mention)
   lazy val notifications = available && relevant
 
-  // Reify the order in which the expression asks questions.
+  // --- Free program and tagless final encoding ---
+
   type Program[A] = Free[Fact, A]
   lazy val program: Program[Boolean] = interpret(notifications)(Free.liftK[Fact])
 
@@ -35,7 +39,9 @@ object FromSlack:
       def &&(b: => F[Boolean]): F[Boolean] = a.ifM(b, false.pure[F])
       def ||(b: => F[Boolean]): F[Boolean] = a.ifM(true.pure[F], b)
 
-  // Write the policy directly in its final encoding. Id needs neither syntax tree.
+  /** Tagless final policy: runs directly on Facts[Id] without allocating a syntax tree,
+    * or reifies into Free/Tree/Trace via fields(...).
+    */
   def policy[F[_]: Monad](ask: Facts[F]): F[Boolean] =
     import BooleanOps.*
     def available = !ask.muted && (!ask.dnd || ask.overrideDnD)
@@ -67,6 +73,7 @@ object FromSlack:
   }
 
   def check(): Unit =
+    // 1. All representations produce the exact same 10-path decision tree and question order.
     val tree = ana[L, Stage, Model](Start)(next)
     val explicit = tabulate(program)
     val paths = routes(tree.map(Option(_)))
@@ -78,7 +85,8 @@ object FromSlack:
       assert(routes(candidate.map(Option(_))) == paths)
     assert(paths.size == 10)
     val table = Slack.table(paths)
-    // Variable substitution (expression flatMap) and short-circuiting (program flatMap).
+
+    // 2. Variable substitution (expression flatMap) and short-circuiting (program/policy flatMap).
     val named = variable("available") && variable("relevant")
     val expanded = named.flatMap {
       case "available" => available
@@ -86,11 +94,25 @@ object FromSlack:
       case name => sys.error(name)
     }
     assert(routes(interpret(expanded)(branch[Fact]).map(Option(_))) == paths)
+
     val unexpected = new (Fact ~> Id):
       def apply[A](q: Fact[A]): A = sys.error(s"Unexpected question $q")
     assert(!interpret(literal[Test[Fact, ?]](false) && atom(q.muted))(unexpected))
     assert(interpret(literal[Test[Fact, ?]](true) || atom(q.mention))(unexpected))
 
+    // With a suspended effect (Eval), policy skips unused fields without forcing them.
+    def failEval[A](name: String): Eval[A] = Eval.later(sys.error(s"Unexpected question $name"))
+    val mutedOnly = Facts[Eval](
+      preference = failEval("preference"),
+      muted = Eval.now(true),
+      dnd = failEval("dnd"),
+      overrideDnD = failEval("overrideDnD"),
+      directMessage = failEval("directMessage"),
+      mention = failEval("mention")
+    )
+    assert(!policy(mutedOnly).value)
+
+    // 3. Exhaustive agreement across all 64 fact combinations.
     for
       pref <- Preference.values
       muted <- List(false, true)
@@ -116,15 +138,15 @@ object FromSlack:
       assert(hylo(Start)(next)(alg) == expected)
       assert(run(tree)(ask) == Right(expected))
 
-      val (steps, decision) = program.foldMap(explain(ask)).run
-      assert(decision == expected)
       val trace = explain(ask)
+      val (steps, decision) = program.foldMap(trace).run
+      assert(decision == expected)
       assert(interpret(notifications)(trace).run == (steps, decision))
       assert(policy(fields(trace)).run == (steps, decision))
       assert(roundTrip.foldMap(trace).run == (steps, decision))
       assert(run(directTree)(trace).run == (steps, Right(decision)))
       def agrees[X](s: Step[Fact, X]): Boolean = ask(s.question) == s.answer
       assert(paths.filter(_.steps.forall(agrees(_))) == Vector(Path(steps, decision)))
-      assert(run(explicit)(explain(ask)).run == (steps, Right(decision)))
+      assert(run(explicit)(trace).run == (steps, Right(decision)))
 
     println("Slack: expressions, Free, tagless final, trees and Decisions4s agree on all 64 inputs.")

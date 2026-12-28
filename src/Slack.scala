@@ -1,5 +1,4 @@
 import cats.{Id, ~>}
-import cats.data.WriterT
 import cats.free.Cofree
 import higherkindness.droste.{Algebra, Coalgebra, Embed}
 import Decisions.*, Decisions.given
@@ -117,6 +116,7 @@ object Slack:
     assert(insert(program, mutedPath).exists(_ eq program))
     val updated = insert(program, additional).toOption.get
     assert(annotate[L, Model, Stats](updated)(statistics).head == after.head)
+    val allRoutes = routes(program.map(Option(_))) // Include uncovered leaves.
     val expectedRoutes = routes(program)
     assert(expectedRoutes.toSet == paths.toSet)
     for ps <- paths.permutations do
@@ -175,16 +175,9 @@ object Slack:
       assert(revised == Right(decide(facts, true)))
       if result == Right(None) then missing += 1
       if revised == Right(None) then stillMissing += 1
-      type Trace[X] = WriterT[Id, Vector[Step[Fact, ?]], X]
-      val trace = new (Fact ~> Trace):
-        def apply[X](q: Fact[X]): Trace[X] =
-          val a = facts.answer(q)
-          WriterT[Id, Vector[Step[Fact, ?]], X]((Vector(Step(q, a)), a))
-      val (taken, traced) = run(program)(trace).run
+      val (taken, traced) = run(program)(explain(reader(facts))).run
       assert(traced == result)
-      val why = explain[Fact, Option[Boolean]](reader(facts))
-      assert(result.map(a => Path(taken, a)) == Right(cata(program)(why)))
-      expected.foreach(p => assert(taken == p.steps))
+      assert(allRoutes.filter(_.steps.forall(agrees(_))) == Vector(Path(taken, expected.map(_.result))))
       assert(evaluate[Fact, Id, Cached, Option[Boolean]](after)(reader(facts)) == revised)
       snapshots += 1
     assert((snapshots, missing, stillMissing) == (32, 6, 4))

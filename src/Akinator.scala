@@ -126,7 +126,6 @@ object Akinator:
     for target <- profiles do
       var expanded = 0
       var transitioned = 0
-      var asked = Vector.empty[Attribute]
       val traced = tabulate(build { g =>
         expanded += 1
         step(g).map { result =>
@@ -135,13 +134,12 @@ object Akinator:
         }
       })
       assert(expanded == 0 && transitioned == 0)
-      val trace = new (Question ~> Id):
-        def apply[A](q: Question[A]): A = q match
-          case Question.Observe(attr) =>
-            asked :+= attr
-            simulated(target)(q)
-      val guess = run(traced)(trace).toOption.get
-      assert(program.foldMap(simulated(target)) == guess)
+      val ask = simulated(target)
+      val (steps, guess) = program.foldMap(explain(ask)).run
+      val asked = steps.map(_.question match
+        case Question.Observe(attr) => attr)
+      assert(program.foldMap(ask) == guess)
+      assert(run(traced)(explain(ask)).run == (steps, Right(guess)))
       assert(guess.character == target.character)
       assert(asked.distinct == asked && expanded == asked.size + 1 && transitioned == asked.size)
       println(f"  ${guess.character}%-9s ${guess.confidence * 100}%.2f%% via ${asked.mkString(" -> ")}")
@@ -179,7 +177,7 @@ object Akinator:
             recorded.answer match
               case a: Answer => a
               case _ => sys.error("Invalid recorded answer")
-      assert(program.foldMap(replay) == path.result && i == path.steps.size)
+      assert(program.foldMap(explain(replay)).run == (path.steps, path.result))
     val depth = allGuessPaths.map(_.steps.size).max
     assert((total, allGuessPaths.size, depth) == (349, 233, 6))
     println(f"Guessing model: $first scores $bits%.4f bits. $total nodes, ${allGuessPaths.size} guesses, maximum depth $depth.")

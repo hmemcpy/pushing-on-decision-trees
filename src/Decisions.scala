@@ -1,15 +1,25 @@
 import cats.{Applicative, Eval, Foldable, Id, Monad, Traverse, ~>}
+import cats.data.Writer
 import cats.free.Free
 import cats.syntax.all.*
 import higherkindness.droste.{Algebra, Coalgebra, Embed, Project}
 
 object Decisions:
   import Schemes.*
-  trait AnswerSpace[Q[_]]:
-    def values[X](question: Q[X]): Vector[X]
-
   final case class Step[Q[_], X](question: Q[X], answer: X)
   final case class Path[Q[_], A](steps: Vector[Step[Q, ?]], result: A)
+
+  type Trace[Q[_]] = [A] =>> Writer[Vector[Step[Q, ?]], A]
+
+  /** Record the questions the program actually asks, in order. */
+  def explain[Q[_]](ask: Q ~> Id): Q ~> Trace[Q] =
+    new (Q ~> Trace[Q]):
+      def apply[A](q: Q[A]): Trace[Q][A] =
+        val answer = ask(q)
+        Writer(Vector[Step[Q, ?]](Step(q, answer)), answer)
+
+  trait AnswerSpace[Q[_]]:
+    def values[X](question: Q[X]): Vector[X]
 
   enum Error:
     case EmptyDomain, DuplicateAnswer, OutsideDomain, MissingAnswer
@@ -90,29 +100,15 @@ object Decisions:
       )
     )
 
-  /** Fold the selected path from the leaf back to the root. As a strict algebra
-    * this requires a pure answer in the declared domain at every node.
-    * Use run for effectful answers or checked single-path evaluation.
-    */
-  def pathAlgebra[Q[_], A, R](ask: Q ~> Id)(leaf: A => R)(
-      prepend: (Step[Q, ?], R) => R
-  ): Algebra[[X] =>> View[Q, A, X], R] = Algebra {
-    case Left(a) => leaf(a)
+  /** Strict fold over an explicit tree. Requires an in-domain answer at every node. */
+  def select[Q[_], A](ask: Q ~> Id): Algebra[[X] =>> View[Q, A, X], A] = Algebra {
+    case Left(a) => a
     case Right(b) =>
       val answer = ask(b.question)
-      val (_, child) = b.edges.find(_._1 == answer).getOrElse {
+      b.edges.find(_._1 == answer).getOrElse {
         throw new IllegalArgumentException("Answer outside the branch's declared domain")
-      }
-      prepend(Step(b.question, answer), child)
+      }._2
   }
-
-  def select[Q[_], A](ask: Q ~> Id): Algebra[[X] =>> View[Q, A, X], A] =
-    pathAlgebra[Q, A, A](ask)(identity)((_, child) => child)
-
-  def explain[Q[_], A](ask: Q ~> Id): Algebra[[X] =>> View[Q, A, X], Path[Q, A]] =
-    pathAlgebra[Q, A, Path[Q, A]](ask)(a => Path(Vector.empty, a)) { (step, child) =>
-      child.copy(steps = step +: child.steps)
-    }
 
   final case class InvalidAnswer[Q[_]](step: Step[Q, ?])
 

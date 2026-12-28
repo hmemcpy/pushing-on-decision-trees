@@ -144,7 +144,7 @@ object Slack:
     assert(annotate[L, Model, Stats](updated)(statistics).head == after.head)
 
     // 3. Order independence and domain validation errors.
-    val allPaths = pathsOf(partial.map(Option(_))) // Includes uncovered leaves.
+    val allPaths = pathsToLeaves(partial)
     val expectedPaths = pathsOf(partial)
     assert(expectedPaths.toSet == paths.toSet)
     for ps <- paths.permutations do

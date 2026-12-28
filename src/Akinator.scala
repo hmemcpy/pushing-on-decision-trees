@@ -1,4 +1,4 @@
-import cats.{Id, Monad, ~>}
+import cats.{Id, ~>}
 import cats.free.Free
 import cats.effect.IO
 import higherkindness.droste.Algebra
@@ -112,10 +112,7 @@ object Akinator:
         Free.liftF[Question, Answer](Question.Observe(attr))
           .map(a => Left(game.update(attr, a)))
 
-  def build(next: Game => Program[Either[Game, Guess]]): Program[Guess] =
-    Free.defer[Question, Guess](Monad[Program].tailRecM(initial)(next))
-
-  val program = build(step)
+  val program = unfoldProgram(initial)(step)
   val tree = tabulate(program)
 
   // --- Interpreters ---
@@ -149,7 +146,7 @@ object Akinator:
     for target <- profiles do
       var expanded = 0
       var transitioned = 0
-      val traced = tabulate(build { g =>
+      val traced = tabulate(unfoldProgram(initial) { g =>
         expanded += 1
         step(g).map { result =>
           if result.isLeft then transitioned += 1
@@ -185,7 +182,7 @@ object Akinator:
       case Right(b) => 1 + b.edges.map(_._2).sum
     }
     var expansions = 0
-    val root = tabulate(build { g =>
+    val root = tabulate(unfoldProgram(initial) { g =>
       expansions += 1
       step(g)
     })
@@ -193,7 +190,7 @@ object Akinator:
     assert(root.resume.left.toOption.exists(_.edges.size == 3) && expansions == 1)
 
     val total = cata(tree)(size)
-    val allGuessPaths = pathsOf(tree.map(Option(_)))
+    val allGuessPaths = pathsToLeaves(tree)
     assert(allGuessPaths.forall(p => p.steps.map(_.question).distinct.size == p.steps.size))
     assert(allGuessPaths.forall(p => p.result.confidence.isFinite && p.result.confidence <= 1.0))
     assert(total == 1 + (allGuessPaths.size - 1) / 2 * 3)

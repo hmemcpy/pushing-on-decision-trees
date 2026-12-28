@@ -34,14 +34,18 @@ object Expressions:
   final case class Test[Q[_], A](question: Q[A], accepts: A => Boolean):
     def run[F[_]: Functor](ask: Q ~> F): F[Boolean] = ask(question).map(accepts)
 
-  /** Short-circuiting monadic interpreter: ifM keeps the right operand by name so
-    * skipped subexpressions never query ask (even in Id).
-    */
+  // Expr[Boolean] can also be an F[Boolean]. Keep evaluation distinct from building syntax.
+  extension [F[_]](a: F[Boolean])
+    def notM(using Functor[F]): F[Boolean] = a.map(!_)
+    def andM(b: => F[Boolean])(using Monad[F]): F[Boolean] = a.ifM(b, false.pure[F])
+    def orM(b: => F[Boolean])(using Monad[F]): F[Boolean] = a.ifM(true.pure[F], b)
+
+  /** The by-name right operands keep skipped subexpressions from calling ask, even in Id. */
   def interpret[Q[_], F[_]: Monad](expr: Expr[Test[Q, ?]])(ask: Q ~> F): F[Boolean] =
     def go(e: Expr[Test[Q, ?]]): F[Boolean] = e.resume match
       case Right(t)       => t.run(ask)
       case Left(Lit(b))   => b.pure[F]
-      case Left(Not(a))   => go(a).map(!_)
-      case Left(And(a,b)) => go(a).ifM(go(b), false.pure[F])
-      case Left(Or(a,b))  => go(a).ifM(true.pure[F], go(b))
+      case Left(Not(a))   => go(a).notM
+      case Left(And(a,b)) => go(a).andM(go(b))
+      case Left(Or(a,b))  => go(a).orM(go(b))
     go(expr)

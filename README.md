@@ -325,15 +325,38 @@ That's the tagless final signature! Okay, that's cheating a little - `slackProgr
 
 Look back at `compile`. The only two things tying its *output* to `Free` were `Free.liftF` and `Free.pure`. We already have `ask` for the first and `Monad[F].pure` for the second! So `interpret(expr)(ask)` runs the exact same recursion into any `Monad[F]`, with `test(t)` calling `ask(t.question).map(t.accepts)` and `Free.pure(b)` becoming `b.pure[F]`. Pick `F` at the call site - and `interpret(expr)(Free.liftK[Fact])` hands us right back `compile(expr)`.
 
-We can go one step further and put our short-circuiting `And`, `Or`, and `Not` straight onto any `F[Boolean]`:
+Can we get rid of the *input* tree too? I'd like to write `!ask(Muted) && ...` again. Except we've already written the code for short-circuiting `&&` once, inside `compile`. Let's pull it out and give it a name.
 
 ```scala
-extension [F[_]: Monad](a: F[Boolean])
-  def unary_! : F[Boolean] = a.map(!_)
-  def &&(b: => F[Boolean]): F[Boolean] = a.ifM(b, false.pure[F])
-  def ||(b: => F[Boolean]): F[Boolean] = a.ifM(true.pure[F], b)
+extension [F[_]](a: F[Boolean])
+  def notM(using Functor[F]): F[Boolean] = a.map(!_)
+  def andM(b: => F[Boolean])(using Monad[F]): F[Boolean] = a.ifM(b, false.pure[F])
+  def orM(b: => F[Boolean])(using Monad[F]): F[Boolean] = a.ifM(true.pure[F], b)
+```
+
+Here are the three corresponding cases in `interpret`.
+
+```scala
+case Left(Not(a))   => go(a).notM
+case Left(And(a,b)) => go(a).andM(go(b))
+case Left(Or(a,b))  => go(a).orM(go(b))
+```
+
+Why `andM`? Didn't I just say I wanted `&&`?
+
+Well, suppose `a` and `b` are both `Expr[Boolean]`. We already gave `a && b` a perfectly good meaning - build an `And(a, b)`. But `Expr[Boolean]` is also `Free[BoolAlg, Boolean]`, which fits `F[Boolean]` just fine! Now `a.andM(b)` makes sense too - run `a` and only continue with `b` if we get `true`. Call both of these `&&` in the same scope and Scala quite reasonably asks us to make up our minds.
+
+So let's give those three operations their familiar spelling just inside `policy`.
+
+```scala
+object BooleanOps:
+  extension [F[_]: Monad](a: F[Boolean])
+    def unary_! : F[Boolean] = a.notM
+    def &&(b: => F[Boolean]): F[Boolean] = a.andM(b)
+    def ||(b: => F[Boolean]): F[Boolean] = a.orM(b)
 
 def policy[F[_]: Monad](ask: Fact ~> F): F[Boolean] =
+  import BooleanOps.*
   def available = !ask(Muted) && (!ask(InDnD) || ask(DnDOverride))
   def relevant = ask(Channel).map(_ == Preference.Everything) ||
     ask(DirectMessage) || ask(Mention)
@@ -1055,10 +1078,32 @@ Note that these are ordered paths: you can insert them in any order, as long as 
 
 ### Can I get the table back?
 
-We started with five rows and built a tree. How do we export that tree back to Decisions4s? Fold it into paths! Every covered leaf becomes a row with no conditions yet, every hole drops out, and on the way back up we prepend each edge's question and answer:
+We started with five rows and built a tree. Let's fold it back into paths. At a leaf we have the result and an empty vector of steps. On the way back up, prepend each edge's question and answer.
 
 ```scala
-val rows = pathsOf(Slack.partial)   // the five-path Slack policy
+val all = pathsToLeaves(Slack.partial)
+assert(all.size == 7)
+```
+
+Hang on. Seven?
+
+Of course! We picked up the two holes as well. If I want to know which paths I've forgotten to cover, those are precisely the two I'm interested in. If I'm exporting a decision table, what on earth would I put in their output column?
+
+Abstract over the thing that changes. How many paths does a leaf contribute? For Akinator, every guess contributes one. For the Slack table, `Some(false)` contributes one and `None` contributes zero. Which, conveniently, is exactly what `Option.toVector` does.
+
+```scala
+def pathsToLeaves[Q[_], A](tree: Tree[Q, A]): Vector[Path[Q, A]] =
+  cata(tree)(collectPaths[Q, A, A](a => Vector(a)))
+
+def pathsOf[Q[_], A](tree: PartialTree[Q, A]): Vector[Path[Q, A]] =
+  cata(tree)(collectPaths[Q, Option[A], A](_.toVector))
+```
+
+The argument to `collectPaths` has type `V => Vector[A]`. That lets us go from a leaf holding an `Option[Boolean]` to a row holding a `Boolean`, without changing how we collect the steps along the way.
+
+```scala
+val rows = pathsOf(Slack.partial)
+assert(rows.size == 5)
 val table = Slack.decisionTable(rows)
 val result = table.evaluateSingle(facts).output.map(_.map(_.decision))
 ```
@@ -1283,9 +1328,9 @@ scala-cli run .                 # check all three examples
 scala-cli run . -- --tables     # print the Slack and Titanic tables as Markdown
 scala-cli run . -- --play       # y, n or ?
 scala-cli run . -- --deep       # also exercise a tree 10,000 levels deep
-scala-cli run . -- --bonus      # four more recursion schemes
+scala-cli run . -- --bonus      # recursion schemes, map colouring and Sudoku
 ```
 
 ---
 
-**Still here?** [The bonus chapter](bonus/README.md) compares other ways to write the same pruning edit and shows how to compute a path-length statistic without enumerating paths. There's also a [Haskell version](haskell/README.md) if you want to see which pieces disappear once the language is lazy.
+**Still here?** [The bonus chapter](bonus/README.md) compares other ways to write the same pruning edit and shows how to compute a path-length statistic without enumerating paths. Or, if you'd like to know what happens when we try *every* answer, [let's colour a map and solve a Sudoku](bonus/Sudoku.md). There's also a [Haskell version](haskell/README.md) if you want to see which pieces disappear once the language is lazy.

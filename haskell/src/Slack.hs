@@ -2,6 +2,7 @@ module Slack where
 
 import Control.Comonad.Cofree (Cofree)
 import qualified Control.Monad.Trans.Free as F
+import Data.Functor (void)
 import Data.Functor.Identity (Identity(..))
 import Data.List (permutations, subsequences)
 import Data.Type.Equality (TestEquality(..), (:~:)(Refl))
@@ -175,7 +176,8 @@ expected revised (Facts (Identity c) (Identity m) (Identity d) (Identity o) (Ide
 
 check :: Bool -> IO ()
 check showTables = do
-  let ok = either (error . show) id
+  let ok :: Show e => Either e a -> a
+      ok = either (error . show) id
 
   -- 1. Expression AST, tagless final, tree reification, tracing, and first-match/single-hit tables.
   let fromExpr   = interpretExpr notificationsExpr branch
@@ -235,7 +237,7 @@ check showTables = do
   assertThat "Slack after" (results policyStore after == map (expected True) contexts
                          && summary after == Stats 7 6 2)
   assertThat "Slack tables"
-    (toTable [repeatedPath] == Left DuplicateQuestion
+    (void (toTable [repeatedPath]) == Left DuplicateQuestion
      && all (\c -> evaluateSingle matchFacts partialTable c == Right (expected False c)) contexts
      && all (\c -> evaluateSingle matchFacts extendedTable c == Right (expected True c)) contexts
      && all (\c -> (evaluateSingle matchFacts overlapTable c == Left MultipleMatches) == runIdentity (muted c)) contexts)

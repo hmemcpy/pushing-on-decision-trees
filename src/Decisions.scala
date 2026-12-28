@@ -102,6 +102,13 @@ object Decisions:
   def choices[Q[_], X, R](q: Q[X])(f: X => R)(using Q ~> Finite): Branch[Q, R] =
     Branch.tabulate(q)(f).fold(e => throw new IllegalArgumentException(e.toString), identity)
 
+  /** Ask questions until a step produces a result. Left continues with a new seed. */
+  def unfoldProgram[Q[_], S, A](seed: S)(
+      step: S => Free[Q, Either[S, A]]
+  ): Free[Q, A] =
+    type Program[X] = Free[Q, X]
+    Free.defer[Q, A](Monad[Program].tailRecM(seed)(step))
+
   // --- Tabulation and evaluation ---
 
   /** Interpret a single question into a one-level decision tree over its finite domain. */
@@ -187,6 +194,11 @@ object Decisions:
     val empty = e.algebra(Left(None))
     paths.foldLeftM(empty)((tree, path) => insert(tree, path))
 
+  /** One path per leaf, including holes in a partial tree. */
+  def pathsToLeaves[Q[_], A](tree: Tree[Q, A]): Vector[Path[Q, A]] =
+    cata(tree)(collectPaths[Q, A, A](a => Vector(a)))
+
+  /** Only covered paths, stripping the outer Option from each result. */
   def pathsOf[Q[_], A](tree: PartialTree[Q, A]): Vector[Path[Q, A]] =
     cata(tree)(collectPaths[Q, Option[A], A](_.toVector))
 

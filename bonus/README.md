@@ -94,6 +94,10 @@ That gives us `16` (`1 + 3 + 3 + 4 + 5`). Holes contribute zero. (This weights e
 
 That's a *zygomorphism*: a main fold that gets to read the results of an auxiliary fold at every step. In [BonusSchemes.scala](BonusSchemes.scala), it's just a single `cata` whose carrier is `(B, A)` - the auxiliary algebra sees only the `B`s, the main algebra sees both, and unlike `para` we don't have to keep the original child subtree around.
 
+## What if we try every answer?
+
+So far, given a question, somebody has always been kind enough to supply the answer. What happens if all we know is that it could be a 2 or a 7? [From colouring a map to solving Sudoku](Sudoku.md) puts Akinator's loop to work on a search problem. The checks run with the same `--bonus` flag.
+
 ## A few things to try
 
 * `totalQuestions`'s auxiliary fold already counts holes. Update the main algebra to include `stats.missing` as well - the sum across all seven leaf depths should jump to `24`. Which two paths added `8`?

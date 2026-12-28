@@ -53,6 +53,25 @@ object Checks:
     assert(compose[Probe, Int, PartialTree[Probe, Int]](Vector(Path(Vector[Step[Probe, ?]](Step(Probe.Number, 2)), 1))).isLeft)
     assert(compose[Probe, Int, PartialTree[Probe, Int]](Vector.empty).exists(t => run(t)(answer(0)) == Right(None)))
 
+    // 3. Visiting every leaf preserves holes. Exporting a partial policy drops only the outer None.
+    assert(pathsToLeaves(tree).map(_.result) == Vector(Some("covered"), None))
+    assert(pathsOf(tree) == Vector(path))
+    val nested: PartialTree[Probe, Option[Int]] = tree.map(_.map(_ => None))
+    assert(pathsToLeaves(nested).map(_.result) == Vector(Some(None), None))
+    assert(pathsOf(nested).map(_.result) == Vector(None))
+    val nullable: Tree[Probe, String] = Free.pure(null)
+    assert(pathsToLeaves(nullable).map(_.result) == Vector(null))
+
+    // 4. Even with Boolean variables the operators must construct syntax.
+    import Expressions.*, Expressions.given
+    val a: Expr[Boolean] = variable(false)
+    val b: Expr[Boolean] = variable(true)
+    assert((!a).resume == Left(BoolAlg.Not(a)))
+    assert((a && b).resume == Left(BoolAlg.And(a, b)))
+    assert((a || b).resume == Left(BoolAlg.Or(a, b)))
+    assert(!andM[Id](false)(sys.error("forced right side of &&")))
+    assert(orM[Id](true)(sys.error("forced right side of ||")))
+
   def deep(depth: Int): Unit =
     type L[R] = Layer[Probe, Int, R]
     type T = Tree[Probe, Int]
@@ -103,8 +122,12 @@ object Checks:
     println(s"Depth $depth: ana, cata, annotation, hylo, lazy/eager evaluation, insertion, no-op and path recovery passed.")
 
 @main def verifyAllDecisionTrees(args: String*): Unit =
-  if args.contains("--play") then Akinator.play().unsafeRunSync()
-  else if args.contains("--bonus") then BonusSchemes.check()
+  if args.headOption.contains("--sudoku") then
+    Sudoku.show(args.drop(1).mkString)
+  else if args.contains("--play") then Akinator.play().unsafeRunSync()
+  else if args.contains("--bonus") then
+    BonusSchemes.check()
+    Sudoku.check()
   else
     Checks.laws()
     if args.contains("--tables") then

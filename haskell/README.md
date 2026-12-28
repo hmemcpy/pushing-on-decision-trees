@@ -7,6 +7,8 @@ cabal update
 cabal run decisions
 cabal run decisions -- --tables
 cabal run decisions -- --play
+cabal run decisions -- --bonus
+cabal run decisions -- --sudoku 53..7.... 6..195... .98....6. 8...6...3 4..8.3..1 7...2...6 .6....28. ...419..5 ....8..79
 ```
 
 Tested with GHC 9.6.7, cabal-install 3.12.1.0, `free` 5.2, and `recursion-schemes` 5.2.3 (no extra packages needed for tracing or decision tables). Answer with `y`, `n`, or `?` when playing - try three yeses, then try six abstentions (`?`).
@@ -30,6 +32,16 @@ To mirror the Scala walkthrough's new pieces without pulling in extra dependenci
 3. [Titanic](src/Titanic.hs) models `Passenger f` as HKD too, reuses [Information.hs](src/Information.hs) unchanged, and trains the tree with `hylo roll step`. Passing `build model` as `roll` computes pruning costs on the fly during construction, `prune` removes splits using the exact same `edit` traversal that inserted paths in Slack, and `toTable` exports the pruned 10-leaf classifier into a single-hit Markdown table verified across all 324 passenger profiles.
 
 For `edit`, we pull `elgot` straight from [recursion-schemes](https://hackage.haskell.org/package/recursion-schemes-5.2.3/docs/Data-Functor-Foldable.html#v:elgot). The outer `Either` decides whether to short-circuit or descend, while the result `Either e (Maybe t)` distinguishes a domain conflict, a no-op, and a replacement. `Compose f ((,) t)` keeps each original child paired with its recursive result so `join` can traverse for errors and only rebuild when a child actually changed. Skipped edges still allocate a tiny wrapper, but their subtrees stay untouched.
+
+## Bonus · From colouring a map to solving Sudoku
+
+[The Scala walkthrough](../bonus/Sudoku.md) asks what happens if a question has several legal answers, or none at all. In [Sudoku.hs](src/Sudoku.hs), put the continuation in the question and we get a `Functor` for free.
+
+```haskell
+data Question r = Pick Int String (Char -> r) deriving Functor
+```
+
+Now the `free` package already has the unfold we need. The search is `foldFree search . unfold step`. The list interpreter maps the continuation over the legal colours. An impossible square contributes `[]`, a completed board contributes a singleton, and `take 2` is enough to check uniqueness. Run `cabal run decisions -- --bonus` to check both the four-country map and the Sudoku puzzles.
 
 ## Comparing the ports
 

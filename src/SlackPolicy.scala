@@ -35,9 +35,9 @@ object SlackPolicy:
 
   object BooleanOps:
     extension [F[_]: Monad](a: F[Boolean])
-      def unary_! : F[Boolean] = a.map(!_)
-      def &&(b: => F[Boolean]): F[Boolean] = a.ifM(b, false.pure[F])
-      def ||(b: => F[Boolean]): F[Boolean] = a.ifM(true.pure[F], b)
+      def unary_! : F[Boolean] = a.notM
+      def &&(b: => F[Boolean]): F[Boolean] = a.andM(b)
+      def ||(b: => F[Boolean]): F[Boolean] = a.orM(b)
 
   /** Tagless final policy: runs directly on Facts[Id] without allocating a syntax tree,
     * or reifies into Free/Tree/Trace via fields(...).
@@ -76,13 +76,13 @@ object SlackPolicy:
     // 1. All representations produce the exact same 10-path decision tree and question order.
     val tree = ana[L, Stage, Model](Start)(next)
     val explicit = tabulate(program)
-    val paths = pathsOf(tree.map(Option(_)))
+    val paths = pathsToLeaves(tree)
     val viaExpr = interpret(notifications)(branch[Fact])
     val directTree = policy(fields(branch[Fact]))
     val roundTrip = fromProgram(fields(Free.liftK[Fact]))
     val reified = policy(fields(Free.liftK[Fact]))
     for candidate <- Vector(explicit, viaExpr, directTree, tabulate(roundTrip), tabulate(reified)) do
-      assert(pathsOf(candidate.map(Option(_))) == paths)
+      assert(pathsToLeaves(candidate) == paths)
     assert(paths.size == 10)
     val table = Slack.decisionTable(paths)
 
@@ -93,7 +93,7 @@ object SlackPolicy:
       case "relevant"  => relevant
       case name => sys.error(name)
     }
-    assert(pathsOf(interpret(expanded)(branch[Fact]).map(Option(_))) == paths)
+    assert(pathsToLeaves(interpret(expanded)(branch[Fact])) == paths)
 
     val unexpected = new (Fact ~> Id):
       def apply[A](q: Fact[A]): A = sys.error(s"Unexpected question $q")

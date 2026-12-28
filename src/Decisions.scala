@@ -4,19 +4,25 @@ import cats.free.Free
 import cats.syntax.all.*
 import higherkindness.droste.{Algebra, Coalgebra, Embed, Project}
 
+/** Core decision-tree types, interpreters, and path-based policy composition. */
 object Decisions:
   import Schemes.*
+
+  // --- Tracing ---
+
   final case class Step[Q[_], X](question: Q[X], answer: X)
   final case class Path[Q[_], A](steps: Vector[Step[Q, ?]], result: A)
 
   type Trace[Q[_]] = [A] =>> Writer[Vector[Step[Q, ?]], A]
 
-  /** Record the questions the program actually asks, in order. */
+  /** Wrap a pure interpreter to log every question and answer in order. */
   def explain[Q[_]](ask: Q ~> Id): Q ~> Trace[Q] =
     new (Q ~> Trace[Q]):
       def apply[A](q: Q[A]): Trace[Q][A] =
         val answer = ask(q)
         Writer(Vector[Step[Q, ?]](Step(q, answer)), answer)
+
+  // --- Finite answer spaces and validated branches ---
 
   trait AnswerSpace[Q[_]]:
     def values[X](question: Q[X]): Vector[X]
@@ -25,16 +31,19 @@ object Decisions:
     case EmptyDomain, DuplicateAnswer, OutsideDomain, MissingAnswer
     case DifferentQuestions, PathEndsAtBranch, PathPastLeaf, ConflictingOutcome
 
-  /** Existential X ties a question to its edge labels. No public raw constructor.
-    * A validated fork contains every value in its finite domain exactly once.
+  /** A single question node with an explicit edge for every answer in its finite domain.
+    * Existential X keeps the question paired with its edge labels; construction goes
+    * through checked/tabulate so the edge table is always exhaustive and duplicate-free.
     */
   sealed abstract class Branch[Q[_], R] private ():
     type X
     val question: Q[X]
     val edges: Vector[(X, R)]
-    // The callback can inspect a label but cannot change it or drop an edge.
+
+    // Callers can inspect edge labels when mapping children, but cannot alter labels or drop edges.
     def mapWithAnswer[B](f: (X, R) => B): Branch[Q, B] =
       Branch.make(question, edges.map((a, r) => a -> f(a, r)))
+
     def map[B](f: R => B): Branch[Q, B] = mapWithAnswer((_, r) => f(r))
 
   object Branch:
@@ -64,12 +73,17 @@ object Decisions:
 
     given traverseBranch[Q[_]]: Traverse[[R] =>> Branch[Q, R]] with
       override def map[R, B](b: Branch[Q, R])(f: R => B) = b.map(f)
+
       def traverse[G[_]: Applicative, R, B](b: Branch[Q, R])(f: R => G[B]) =
         b.edges.traverse((a, r) => f(r).map(a -> _)).map(cs => make(b.question, cs))
+
       def foldLeft[R, B](b: Branch[Q, R], z: B)(f: (B, R) => B) =
         b.edges.foldLeft(z)((acc, pair) => f(acc, pair._2))
+
       def foldRight[R, B](b: Branch[Q, R], z: Eval[B])(f: (R, Eval[B]) => Eval[B]) =
         Foldable[Vector].foldRight(b.edges, z)((pair, acc) => f(pair._2, acc))
+
+  // --- Explicit trees and Droste instances ---
 
   type Tree[Q[_], A] = Free[[R] =>> Branch[Q, R], A]
   type View[Q[_], A, R] = Either[A, Branch[Q, R]]
@@ -87,11 +101,13 @@ object Decisions:
       case Right(b) => Free.roll[[R] =>> Branch[Q, R], A](b)
     }
 
-  // These examples use closed enums. User-supplied edge tables use Branch.checked.
+  // Convenience builder for closed enums; external edge tables should call Branch.checked.
   def choices[Q[_]: AnswerSpace, X, R](q: Q[X])(f: X => R): Branch[Q, R] =
     Branch.tabulate(q)(f).fold(e => throw new IllegalArgumentException(e.toString), identity)
 
-  /** Translate a question into its finite table of answers on demand. */
+  // --- Tabulation and evaluation ---
+
+  /** Lift a Free program into an inspectable tree by tabulating each question on demand. */
   def tabulate[Q[_]: AnswerSpace, A](script: Free[Q, A]): Tree[Q, A] =
     type B[R] = Branch[Q, R]
     Free.defer[B, A](
@@ -100,7 +116,7 @@ object Decisions:
       )
     )
 
-  /** Strict fold over an explicit tree. Requires an in-domain answer at every node. */
+  /** Strict fold over an explicit tree; expects an in-domain answer at every node. */
   def select[Q[_], A](ask: Q ~> Id): Algebra[[X] =>> View[Q, A, X], A] = Algebra {
     case Left(a) => a
     case Right(b) =>
@@ -112,13 +128,16 @@ object Decisions:
 
   final case class InvalidAnswer[Q[_]](step: Step[Q, ?])
 
-  // Walk a single path. Finding the answer in a node's edge vector is linear.
+  /** Follow a single path through any Project-able tree, returning InvalidAnswer if
+    * the interpreter supplies a value outside a node's declared domain.
+    */
   def evaluate[Q[_], F[_]: Monad, T, A](tree: T)(ask: Q ~> F)
       (using p: Project[[R] =>> View[Q, A, R], T]): F[Either[InvalidAnswer[Q], A]] =
     Monad[F].tailRecM[T, Either[InvalidAnswer[Q], A]](tree) { node =>
       p.coalgebra(node) match
         case Left(a) => Monad[F].pure(Right(Right(a)))
         case Right(b) => ask(b.question).map { answer =>
+          // Linear scan is fine for small finite domains (enums/booleans).
           b.edges.find(_._1 == answer) match
             case Some((_, child)) => Left(child)
             case None => Right(Left(InvalidAnswer(Step(b.question, answer))))
@@ -128,8 +147,10 @@ object Decisions:
   def run[Q[_], F[_]: Monad, A](tree: Tree[Q, A])(ask: Q ~> F) =
     evaluate[Q, F, Tree[Q, A], A](tree)(ask)
 
-  // The example question enums have stable equality and each question has
-  // a unique answer type. Arbitrary indexed families need stronger evidence.
+  // --- Incremental policy composition ---
+
+  // Relies on stable equality and a single answer type per question value (true for our
+  // closed enums). For open indexed families, require type-equality evidence (see Haskell port).
   def insert[Q[_], A, T](tree: T, path: Path[Q, A])(
       using space: AnswerSpace[Q],
       p: Project[[R] =>> View[Q, Option[A], R], T],
@@ -137,6 +158,7 @@ object Decisions:
   ): Either[Error, T] =
     type L[R] = View[Q, Option[A], R]
     type Steps = List[Step[Q, ?]]
+
     def descend(b: Branch[Q, T], first: Step[Q, ?], tail: Steps)
         : Either[Error, Edit[L, T, Steps]] =
       if first.question != b.question then Left(Error.DifferentQuestions)
@@ -146,6 +168,7 @@ object Decisions:
           (child, Option.when(Step(b.question, a) == first)(tail))
         }
         Right(Edit.Descend(Right(marked)))
+
     edit[L, T, Steps, Error](tree, path.steps.toList) { (current, steps) =>
       (p.coalgebra(current), steps) match
         case (Left(None), Nil) => Right(Edit.Replace(Left(Some(path.result))))

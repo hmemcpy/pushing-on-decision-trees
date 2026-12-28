@@ -1,17 +1,18 @@
-import cats.Id
-import cats.~>
+import scala.util.{Random, Using}
+import cats.{Id, ~>}
 import cats.free.Cofree
 import higherkindness.droste.{Algebra, Coalgebra, Embed, Project}
 import Information.Distribution
 import Decisions.*, Decisions.given
 import Schemes.*, Schemes.given
 
-/** Typed adaptation of Zainab Ali's Titanic example.
+/** Typed adaptation of Zainab Ali's Titanic decision-tree classifier.
   * Data: https://github.com/zainab-ali/titanic/blob/master/src/main/resources/original.csv
   * Feature bins follow her repository; names and post-event fields are omitted.
   */
 object Titanic:
-  import scala.util.Random
+
+  // --- Domain model ---
 
   enum Sex:
     case Female, Male
@@ -46,8 +47,14 @@ object Titanic:
       case HasCabin    => Vector(true, false)
       case Embarked    => Port.values.toVector
 
-  case class Passenger(sex: Sex, age: Age, ticket: Ticket, family: Family,
-      cabin: Boolean, port: Port):
+  case class Passenger(
+      sex: Sex,
+      age: Age,
+      ticket: Ticket,
+      family: Family,
+      cabin: Boolean,
+      port: Port
+  ):
     def answer[A](q: Question[A]): A = q match
       case Gender      => sex
       case AgeBracket  => age
@@ -57,6 +64,7 @@ object Titanic:
       case Embarked    => port
 
   case class Example(passenger: Passenger, label: Label)
+
   case class Counts(survived: Int, died: Int):
     def +(other: Counts): Counts =
       Counts(survived + other.survived, died + other.died)
@@ -65,10 +73,14 @@ object Titanic:
     def errors = math.min(survived, died)
 
   case class Prediction(label: Label, counts: Counts)
+
   type Model = Tree[Question, Prediction]
   type L[R] = View[Question, Prediction, R]
+
   val questions: Vector[Question[?]] =
     Vector(Gender, AgeBracket, TicketClass, FamilySize, HasCabin, Embarked)
+
+  // --- Greedy training coalgebra ---
 
   def counts(rows: Vector[Example]): Counts =
     val yes = rows.count(_.label == Survived)
@@ -93,8 +105,8 @@ object Titanic:
       case _ => end
   }
 
-  /** Every split removes the chosen feature. The embedding decides whether
-    * the same unfold builds a plain tree or computes annotations as it goes.
+  /** Unfold a classifier using whatever Embed[L, T] is in scope - either a plain
+    * Tree or a Cofree annotated with pruning costs on the fly.
     */
   def train[T](rows: Vector[Example], features: Vector[Question[?]] = questions)
       (using Embed[L, T]): T =
@@ -104,28 +116,34 @@ object Titanic:
   def reader(p: Passenger): Question ~> Id = new (Question ~> Id):
     def apply[X](q: Question[X]): X = p.answer(q)
 
+  // --- Cost-complexity annotations and weakest-link pruning ---
+
   case class Cost(counts: Counts, leaves: Int, risk: Int, alpha: Double, minAlpha: Double)
+
   def leafCost(c: Counts): Cost =
     Cost(c, 1, c.errors, Double.PositiveInfinity, Double.PositiveInfinity)
+
   def forkCost(children: Vector[Cost]): Cost =
     require(children.size >= 2, "A split needs at least two alternatives")
     val c = children.map(_.counts).foldLeft(Counts(0, 0))(_ + _)
-    // All answers get a branch. Even an empty group has a fallback leaf,
-    // so it contributes to the size penalty while adding no training errors.
+    // Every answer in the domain gets a branch; empty groups still hold a fallback
+    // leaf, so they count toward the size penalty without adding training errors.
     val leaves = children.map(_.leaves).sum
     val risk = children.map(_.risk).sum
     val alpha = (c.errors - risk).toDouble / (leaves - 1)
     Cost(c, leaves, risk, alpha, math.min(alpha, children.map(_.minAlpha).min))
 
   type Annotated = Cofree[L, Cost]
+
   val summarize = Algebra[L, Cost] {
     case Left(prediction) => leafCost(prediction.counts)
     case Right(b) => forkCost(b.edges.map(_._2))
   }
+
   given costEmbed: Embed[L, Annotated] = cachedEmbed(summarize)
 
-  /** Simultaneous weakest-link pruning. All comparisons use the old costs.
-    * Only ancestors of replacements require fresh internal annotations.
+  /** Simultaneous weakest-link pruning. Threshold checks use the pre-pass costs,
+    * and only ancestors of collapsed splits get fresh Cofree annotations.
     */
   def pruneAt(tree: Annotated, threshold: Double): Annotated =
     val outcome = edit[L, Annotated, Unit, Nothing](tree, ()) { (node, _) =>
@@ -160,53 +178,57 @@ object Titanic:
     require(rows.nonEmpty, "An evaluation sample must be nonempty")
     rows.count(e => predict(model, e.passenger) == e.label).toDouble / rows.size
 
+  // --- Dataset loading and fixed 60/20/20 split ---
+
   case class Sample(rows: Vector[Example], missingAges: Int, missingPorts: Int)
 
   def read(path: String): Vector[Example] = readSample(path).rows
 
+  private def parseRow(line: String, lineNumber: Int): (Example, Boolean, Boolean) =
+    val a = line.split(",", -1)
+    def bad(): Nothing = throw new IllegalArgumentException(s"Invalid CSV row $lineNumber")
+    if a.length != 7 then bad()
+    def bit(s: String) = s match
+      case "1" => true
+      case "0" => false
+      case _ => bad()
+
+    val sex = a(0) match
+      case "female" => Sex.Female
+      case "male"   => Sex.Male
+      case _        => bad()
+    val (age, missingAge) = a(1) match
+      case "" => (Age.Adult, true)
+      case text =>
+        val n = text.toDoubleOption.filter(n => n.isFinite && n >= 0).getOrElse(bad())
+        val bucket = if n < 15 then Age.Child else if n > 50 then Age.Elder else Age.Adult
+        (bucket, false)
+    val ticket = Ticket.fromOrdinal(a(2).toIntOption.filter(n => n >= 1 && n <= 3).getOrElse(bad()) - 1)
+    val family = a(3).toIntOption.filter(_ >= 0).getOrElse(bad()) match
+      case 0 => Family.Single
+      case 1 => Family.Small
+      case _ => Family.Large
+    val (port, missingPort) = a(5) match
+      case "C" => (Port.Cherbourg, false)
+      case "Q" => (Port.Queenstown, false)
+      case "S" => (Port.Southampton, false)
+      case ""  => (Port.Southampton, true)
+      case _   => bad()
+
+    val example = Example(Passenger(sex, age, ticket, family, bit(a(4)), port), if bit(a(6)) then Survived else Died)
+    (example, missingAge, missingPort)
+
   def readSample(path: String): Sample =
-    var missingAges = 0
-    var missingPorts = 0
-    val source = scala.io.Source.fromFile(path)
-    try
+    Using.resource(scala.io.Source.fromFile(path)) { source =>
       val lines = source.getLines()
       require(lines.next() == "sex,age,pclass,family,cabin,port,survived")
-      val rows = lines.zipWithIndex.map { (line, idx) =>
-        val a = line.split(",", -1)
-        def bad(): Nothing = throw new IllegalArgumentException(s"Invalid CSV row ${idx + 2}")
-        if a.length != 7 then bad()
-        def bit(s: String) = s match
-          case "1" => true
-          case "0" => false
-          case _ => bad()
-        val sex = a(0) match
-          case "female" => Sex.Female
-          case "male" => Sex.Male
-          case _ => bad()
-        val age = a(1) match
-          case "" =>
-            missingAges += 1
-            Age.Adult
-          case text =>
-            val n = text.toDoubleOption.filter(n => n.isFinite && n >= 0).getOrElse(bad())
-            if n < 15 then Age.Child else if n > 50 then Age.Elder else Age.Adult
-        val ticket = Ticket.fromOrdinal(a(2).toIntOption.filter(n => n >= 1 && n <= 3).getOrElse(bad()) - 1)
-        val family = a(3).toIntOption.filter(_ >= 0).getOrElse(bad()) match
-          case 0 => Family.Single
-          case 1 => Family.Small
-          case _ => Family.Large
-        val port = a(5) match
-          case "C" => Port.Cherbourg
-          case "Q" => Port.Queenstown
-          case "S" => Port.Southampton
-          case "" =>
-            missingPorts += 1
-            Port.Southampton
-          case _ => bad()
-        Example(Passenger(sex, age, ticket, family, bit(a(4)), port), if bit(a(6)) then Survived else Died)
-      }.toVector
-      Sample(rows, missingAges, missingPorts)
-    finally source.close()
+      val parsed = lines.zipWithIndex.map((line, idx) => parseRow(line, idx + 2)).toVector
+      Sample(
+        rows = parsed.map(_._1),
+        missingAges = parsed.count(_._2),
+        missingPorts = parsed.count(_._3)
+      )
+    }
 
   def splitSample(rows: Vector[Example]) =
     val (training, rest) = new Random(42).shuffle(rows).splitAt(rows.size * 6 / 10)
@@ -216,16 +238,18 @@ object Titanic:
   def check(path: String, checkFixture: Boolean = false): Unit =
     val Sample(rows, missingAges, missingPorts) = readSample(path)
     val (training, validation, test) = splitSample(rows)
+
     val baseline = train[Annotated](training, Vector.empty)
     val gender = train[Annotated](training, Vector(Gender))
     val greedy = train[Annotated](training)
     val candidates = pruningCandidates(greedy)
+
     def correct(t: Annotated, sample: Vector[Example]) =
       sample.count(e => predict(t, e.passenger) == e.label)
+
     val pruned = candidates.maxBy(t => (correct(t, validation), -t.head.leaves))
 
-    // Reference implementation: construct a plain tree, then annotate it.
-    // Compare every node, not just the root or the predictions.
+    // 1. Fused training + annotation matches two-pass construction at every node.
     val plain = train[Model](training)
     val twoPass = annotate[L, Model, Cost](plain)(summarize)
     def sameTree(a: Annotated, b: Annotated): Boolean =
@@ -236,14 +260,18 @@ object Titanic:
             x.edges.map(_._1) == y.edges.map(_._1) &&
             x.edges.zip(y.edges).forall { case ((_, l), (_, r)) => sameTree(l, r) }
         case _ => false)
+
     assert(sameTree(greedy, twoPass))
     assert(rows.forall(e => predict(plain, e.passenger) == predict(greedy, e.passenger)))
     val referenceCandidates = pruningCandidates(twoPass)
     assert(candidates.size == referenceCandidates.size)
     assert(candidates.zip(referenceCandidates).forall((a, b) => sameTree(a, b)))
     println("Titanic: fused training and annotation match two-pass construction and pruning.")
+
+    // 2. Monotonicity, cached cost invariants, and structural sharing on untouched subtrees.
     assert(candidates.last.head.leaves == 1)
     assert(pruneAt(greedy, -1.0) eq greedy)
+
     var shared = 0
     def checkSharing(old: Annotated, fresh: Annotated, threshold: Double): Unit =
       if old.head.minAlpha > threshold + 1e-12 then
@@ -256,26 +284,31 @@ object Titanic:
         val c = fresh.tail.value.toOption.get
         assert(b.question == c.question && b.edges.map(_._1) == c.edges.map(_._1))
         b.edges.zip(c.edges).foreach { case ((_, x), (_, y)) => checkSharing(x, y, threshold) }
+
     for t <- candidates do
       assert(t.head.counts == counts(training))
       assert(t.head.risk == training.count(e => predict(t, e.passenger) != e.label))
       assert(cata[L, Annotated, Cost](t)(summarize) == t.head)
+
     candidates.zip(candidates.drop(1)).foreach { (a, b) =>
       assert(a.head.leaves > b.head.leaves && a.head.risk <= b.head.risk)
       assert(a.head.minAlpha <= b.head.minAlpha + 1e-12)
       checkSharing(a, b, a.head.minAlpha)
     }
+
+    // 3. Empty-leaf count and paired test comparison against the fixture expectations.
     val emptyLeaves = Algebra[L, Int] {
       case Left(p) => if p.counts.size == 0 then 1 else 0
       case Right(b) => b.edges.map(_._2).sum
     }
     val empty = cata[L, Annotated, Int](greedy)(emptyLeaves)
-    // Compare the two predictions for each passenger only after model selection.
+
     val changed = test.filter(e => predict(greedy, e.passenger) != predict(pruned, e.passenger))
     val fixes = correct(pruned, changed)
     val regressions = correct(greedy, changed)
-    assert(fixes + regressions == changed.size) // binary labels
+    assert(fixes + regressions == changed.size) // Binary labels: every disagreement is a fix or regression.
     assert(correct(pruned, test) - correct(greedy, test) == fixes - regressions)
+
     if checkFixture then
       assert((training.size, validation.size, test.size) == (785, 262, 262))
       assert((missingAges, missingPorts, empty) == (263, 2, 12))
@@ -284,6 +317,7 @@ object Titanic:
       assert(correct(greedy, validation) == 200 && correct(pruned, validation) == 200)
       assert(correct(greedy, test) == 206 && correct(pruned, test) == 208)
       assert((changed.size, fixes, regressions) == (20, 11, 9))
+
     println(s"  Defaults: $missingAges ages to Adult, $missingPorts ports to Southampton. $empty empty leaves in the greedy tree.")
     println(s"  Validation: ${correct(greedy, validation)} vs ${correct(pruned, validation)} correct. Test: ${changed.size} changes, $fixes fixes, $regressions regressions.")
     println(s"Titanic: ${rows.size} rows, ${training.size}/${validation.size}/${test.size}, ${candidates.size} candidates, $shared shared subtree roots.")

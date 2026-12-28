@@ -1,32 +1,37 @@
-import cats.{Monad, ~>, Id}
+import cats.{Id, Monad, ~>}
 import cats.free.Free
 import cats.effect.unsafe.implicits.global
 import higherkindness.droste.{Algebra, Coalgebra}
 import Decisions.*, Decisions.given
 import Schemes.*, Schemes.given
 
+/** Shared property checks, domain-boundary tests, and stack-safety stress test. */
 object Checks:
   enum Probe[A]:
     case Number extends Probe[Int]
+
   given AnswerSpace[Probe] with
     def values[A](q: Probe[A]): Vector[A] = q match
       case Probe.Number => Vector(0, 1)
+
   def answer(n: Int): Probe ~> Id = new (Probe ~> Id):
     def apply[A](q: Probe[A]): A = q match
       case Probe.Number => n
 
   def laws(): Unit =
     import Information.*
+
+    // 1. Information gain bounds, scale invariance, and symmetry.
     def gainOf(ps: ((Int, Int), Double)*) = gain(Distribution.checked(ps.toVector))
     assert(gainOf((0, 0) -> 1.0, (1, 1) -> 1.0) == 1.0)
     assert(gainOf((0, 0) -> 3.0, (1, 1) -> 3.0) == 1.0)
     assert(gainOf((0, 0) -> 1.0, (0, 1) -> 1.0, (1, 0) -> 1.0, (1, 1) -> 1.0) == 0.0)
+
     for w <- Vector(-1.0, Double.NaN, Double.PositiveInfinity, 0.0) do
       assert(Distribution.from(Vector("x" -> w)).isLeft)
     assert(Distribution.from(Vector(0 -> Double.MaxValue, 1 -> Double.MaxValue)) == Left(Invalid.Overflow))
     assert(Information.best(Vector(0.5, Double.NaN))(identity).contains((0.5, 0.5)))
-    val ask = Free.liftF[Probe, Int](Probe.Number)
-    assert(ask.foldMap(answer(2)) == 2 && run(tabulate(ask))(answer(2)).isLeft)
+
     val random = new scala.util.Random(42)
     for _ <- 1 to 100 do
       val xs = Vector.fill(20)((random.nextInt(3), random.nextInt(4)) -> random.nextDouble())
@@ -34,6 +39,11 @@ object Checks:
       val scaled = gainOf(xs.map((key, weight) => key -> (weight * 10))*)
       val swapped = gainOf(xs.map((key, weight) => key.swap -> weight)*)
       assert(g >= 0 && math.abs(g - scaled) < 1e-12 && math.abs(g - swapped) < 1e-12)
+
+    // 2. Domain boundaries: foldMap accepts any Int, while tabulated trees reject out-of-domain answers.
+    val ask = Free.liftF[Probe, Int](Probe.Number)
+    assert(ask.foldMap(answer(2)) == 2 && run(tabulate(ask))(answer(2)).isLeft)
+
     val path = Path(Vector[Step[Probe, ?]](Step(Probe.Number, 0)), "covered")
     val tree = compose[Probe, String, Policy[Probe, String]](Vector(path)).toOption.get
     assert(run(tree)(answer(0)) == Right(Some("covered")))
@@ -46,6 +56,7 @@ object Checks:
   def deep(depth: Int): Unit =
     type L[R] = View[Probe, Int, R]
     type T = Tree[Probe, Int]
+
     val grow = Coalgebra[L, Int] { n =>
       if n <= 0 then Left(n)
       else Right(choices(Probe.Number)(x => if x == 0 then n - 1 else -1))
@@ -54,11 +65,15 @@ object Checks:
       case Left(_) => 0
       case Right(b) => 1 + b.edges.map(_._2).max
     }
+
+    // 1. Eager stack-safe schemes via Eval trampolining.
     val tree = ana[L, Int, T](depth)(grow)
     assert(cata(tree)(height) == depth)
     assert(annotate[L, T, Int](tree)(height).head == depth)
     assert(hylo(depth)(grow)(height) == depth)
     assert(run(tree)(answer(0)) == Right(0))
+
+    // 2. Lazy tabulation defers evaluation until run and replays cleanly on each run.
     var seeds = 0
     var transitions = 0
     type Script[R] = Free[Probe, R]
@@ -68,6 +83,7 @@ object Checks:
         transitions += 1
         Left(if x == 0 then n - 1 else -1)
       }
+
     val lazyTree = tabulate(Free.defer[Probe, Int] {
       seeds += 1
       Monad[Script].tailRecM(depth)(lazyStep)
@@ -77,6 +93,8 @@ object Checks:
     assert(seeds == 1 && transitions == depth)
     assert(run(lazyTree)(answer(0)) == Right(0))
     assert(seeds == 2 && transitions == 2 * depth)
+
+    // 3. Deep policy composition, idempotent re-insertion, and path recovery.
     val path = Path(Vector.fill[Step[Probe, ?]](depth)(Step(Probe.Number, 0)), 7)
     val policy = compose[Probe, Int, Policy[Probe, Int]](Vector(path)).toOption.get
     assert(run(policy)(answer(0)) == Right(Some(7)))

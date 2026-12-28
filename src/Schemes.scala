@@ -4,8 +4,9 @@ import cats.free.Cofree
 import cats.syntax.all.*
 import higherkindness.droste.{Algebra, Coalgebra, CoalgebraM, Embed, Project, scheme}
 
-/** Stack-safe recursion through Droste and Eval. */
+/** Stack-safe recursion schemes built on Droste and Cats Eval. */
 object Schemes:
+
   def hylo[F[_]: Traverse, S, B](seed: S)(step: Coalgebra[F, S])(
       alg: Algebra[F, B]
   ): B =
@@ -20,6 +21,8 @@ object Schemes:
       (using e: Embed[F, T]): T =
     hylo(seed)(step)(e.algebra)
 
+  // --- Cached Cofree annotations ---
+
   def annotateLayer[F[_]: Functor, M](alg: Algebra[F, M]): Algebra[F, Cofree[F, M]] =
     Algebra(layer => Cofree(alg(layer.map(_.head)), Eval.now(layer)))
 
@@ -30,14 +33,20 @@ object Schemes:
   given cachedProject[F[_], M]: Project[F, Cofree[F, M]] with
     def coalgebra = Coalgebra(_.tail.value)
 
-  // Use one summary algebra for construction and edits. The type M alone
-  // cannot guarantee that two embeddings give a cached head the same meaning.
+  // Stick to the same summary algebra for construction and edits: the type M
+  // alone can't enforce that two embeddings give a cached head the same meaning.
   def cachedEmbed[F[_]: Functor, M](alg: Algebra[F, M]): Embed[F, Cofree[F, M]] =
     new Embed[F, Cofree[F, M]]:
       def algebra = annotateLayer(alg)
 
-  /** Descend rebuilds its layer only if a child changes. Use Replace for
-    * unconditional changes. None on a child skips its plan and projection.
+  // --- Selective top-down edits with structural sharing ---
+
+  /** One step of a tree edit.
+    *
+    * - Keep stops and reuses the current subtree as-is.
+    * - Replace swaps in a new layer unconditionally.
+    * - Descend pairs each existing child with optional remaining work, rebuilding
+    *   this layer only if at least one visited child actually changes.
     */
   enum Edit[F[_], T, R]:
     case Keep()
@@ -45,16 +54,19 @@ object Schemes:
     case Descend(children: F[(T, Option[R])])
 
   given traverseEdit[F[_]: Traverse, T]: Traverse[[R] =>> Edit[F, T, R]] with
-    // Only a Some in Descend is a recursive position.
+    // Only a Some inside Descend is a recursive slot.
     private val kids = Traverse[F].compose[[R] =>> (T, R)].compose[Option]
+
     def traverse[G[_]: Applicative, A, B](e: Edit[F, T, A])(f: A => G[B]): G[Edit[F, T, B]] =
       e match
         case Edit.Keep() => Applicative[G].pure(Edit.Keep())
         case Edit.Replace(layer) => Applicative[G].pure(Edit.Replace(layer))
         case Edit.Descend(cs) => kids.traverse(cs)(f).map(Edit.Descend(_))
+
     def foldLeft[A, B](e: Edit[F, T, A], z: B)(f: (B, A) => B): B = e match
       case Edit.Descend(cs) => kids.foldLeft(cs, z)(f)
       case _ => z
+
     def foldRight[A, B](e: Edit[F, T, A], z: Eval[B])(f: (A, Eval[B]) => Eval[B]): Eval[B] = e match
       case Edit.Descend(cs) => kids.foldRight(cs, z)(f)
       case _ => z
@@ -65,6 +77,7 @@ object Schemes:
     type Check[A] = EitherT[Eval, E, A]
     type Seed = (T, S)
     type Layer[R] = Edit[F, T, R]
+
     val step = CoalgebraM[Check, Layer, Seed] { (node, state) =>
       EitherT.fromEither[Eval](plan(node, state)).map {
         case Edit.Keep() => Edit.Keep()
@@ -73,7 +86,8 @@ object Schemes:
           Edit.Descend(cs.map((old, next) => (old, next.map(s => (old, s)))))
       }
     }
-    // Outer None skips a child. Some(None) means we visited but changed nothing.
+
+    // Outer None means we skipped the child; Some(None) means we visited it with no change.
     val join = Algebra[Layer, Option[T]] {
       case Edit.Keep() => None
       case Edit.Replace(layer) => Some(embed.algebra(layer))
@@ -82,5 +96,6 @@ object Schemes:
           embed.algebra(cs.map((old, change) => change.flatten.getOrElse(old)))
         }
     }
+
     val result = scheme.hyloM(join.lift[Check], step).apply((root, initial))
     result.value.value.map(_.getOrElse(root))

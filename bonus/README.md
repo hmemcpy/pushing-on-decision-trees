@@ -2,22 +2,22 @@
 
 [Back to the main example](../README.md) · [Scala source](Refactorings.scala) · [Haskell port](../haskell/README.md)
 
-Why bother with `Edit`? Isn't there a recursion scheme that lets me reuse a subtree?
+Wait - why did we invent `Edit` in the main walkthrough? Isn't there already a recursion scheme for reusing untouched subtrees?
 
-As it turns out, several. The interesting question is *when* I find out I can reuse it. Let's try three of them on exactly the same pruning pass. Then we'll go back to Slack for a slightly different problem involving two folds.
+As it turns out, there are several. The real question isn't whether you *can* reuse a subtree, it's *when* you find out you can. Let's try three classic schemes on the exact same Titanic pruning pass and see where each one shines (and where it hits a wall). Then we'll circle back to Slack for one more problem that needs two folds working together.
 
-Run `scala-cli run . -- --bonus` from the repository root. All four functions in [the Scala file](Refactorings.scala) use the same `cata` and `hylo` as the main examples.
+Run `scala-cli run . -- --bonus` from the repository root. All four schemes in [Refactorings.scala](Refactorings.scala) are built out of the exact same `cata` and `hylo` we already have.
 
-## If I need the old child, why not just keep it?
+## If we need the old child, why not just keep it?
 
-Suppose I've already pruned the children. For each child I'd like either its replacement or, if nothing changed, the original subtree. I need access to both.
+Suppose we've already pruned the children of a node. For each child, we want either its pruned replacement or - if nothing changed - the original subtree. Which means our algebra needs access to both.
 
 ```scala
 // cata    F[A]      => A
 // para    F[(T, A)] => A
 ```
 
-That's a *paramorphism*. To derive it, take `F[(T, R)]` as the layer. Project the tree and duplicate each child. Keep one reference and recurse into the other. In [`bottomUp`](Refactorings.scala) I make two quite different uses of the pair.
+That's a *paramorphism*. To build one, use `F[(T, R)]` as the layer: project the tree, duplicate each child, keep one copy intact, and recurse into the other. In [`bottomUp`](Refactorings.scala), we lean on both halves of that pair for two very different reasons:
 
 ```scala
 // Calculate this node's cost from the original children.
@@ -27,24 +27,24 @@ val cost = forkCost(b.edges.map(_._2._1.head))
 val kids = b.map((old, pass) => pass.change.getOrElse(old))
 ```
 
-Using the old costs matters. Otherwise I might collapse a child, recalculate its parent's cost and collapse that too, all in what was supposed to be a simultaneous pruning pass.
+Sticking to the old costs matters. If we recalculated a parent's cost from the *pruned* children, collapsing a child could cascade into collapsing its parent too - turning what should be a single simultaneous pass into a chain reaction.
 
-Now try a threshold of −1. The smallest cost in our training tree is zero. How many nodes do I have to visit to decide to leave the whole thing alone?
+Now test `bottomUp` with a threshold of `-1`. The smallest pruning cost in our training tree is zero, so nothing can possibly be pruned. How many nodes do we need to visit to figure that out?
 
-My `para` visited **140**, every single one of them. It handed me back the original root and didn't have to rebuild a thing. I could have told you that by looking at the number on the root!
+Our `para` visited **140** - every single node in the tree. Sure, it handed back the original root without rebuilding a thing, except we could have made that call in O(1) just by glancing at `minAlpha` on the root!
 
 ## Who gets to say we're done?
 
-Consider one pass of Titanic pruning. The cached minimum tells me that some subtree is entirely uninteresting. I'd like to hand it back, annotations and all.
+Look at that cached `minAlpha` on each node during Titanic pruning. The moment it exceeds our threshold, that entire subtree is dead weight - we want to hand it straight back, annotations and all, without descending a single level.
 
-An *apomorphism* lets the parent make that decision for each child. Given a seed, produce a layer, putting either a finished tree or another seed at each edge.
+An *apomorphism* lets a parent make that short-circuit decision for each of its children. Given a seed, produce a layer where every edge holds either a finished tree (`Left`) or another seed to keep unfolding (`Right`):
 
 ```scala
 // apo
 S => F[Either[T, S]]
 ```
 
-For this particular edit both `S` and `T` happen to be `Annotated`. Losing the distinction between `Left` and `Right` would still be rather unfortunate.
+Here both `S` and `T` happen to be `Annotated`, though the `Left`/`Right` tag still carries all the meaning - stop here versus keep going:
 
 ```scala
 val byEdge =
@@ -54,9 +54,9 @@ val byEdge =
   }
 ```
 
-Here `grow` either supplies a replacement leaf or exposes the old layer. Notice the separate check for the root. It doesn't have a parent to make the decision for it.
+`grow` either swaps the node for a leaf or exposes its existing layer. Notice that awkward `if skip(tree) then tree` guard right at the top: the root has no parent to make the edge decision for it, so we have to check it separately.
 
-Move the `Either` outside the `F`. Now the current node gets to decide whether to return a result immediately, before producing a layer.
+Now push the `Either` one step outward - outside the `F`. Suddenly the current node itself gets to decide whether to return immediately before even building a layer:
 
 ```scala
 // Elgot
@@ -69,17 +69,17 @@ val byNode = elgot[L, Annotated, Annotated](tree) { t =>
 }(costEmbed.algebra)
 ```
 
-The ordinary algebra has type `F[A] => A`. To turn this into a `hylo`, use `Either[A, F[R]]` as the layer. Fold the left case with `identity` and the right case with the algebra. That's the entire [Elgot implementation](Refactorings.scala). The [Haskell version](../haskell/src/Decisions.hs) uses the one in `recursion-schemes` directly.
+Turning that into a `hylo` takes three lines: use `Either[A, F[R]]` as the layer functor, fold `Left` with `identity`, and fold `Right` with our ordinary `F[A] => A` algebra. That's literally the entire [Elgot implementation](Refactorings.scala). (The [Haskell version](../haskell/src/Decisions.hs) pulls `elgot` straight out of `recursion-schemes`.)
 
-I rather like the Elgot version for pruning. I already know from the cache whether there's work to do. With Slack I may have to get all the way to the bottom of a path before I discover that I've inserted it before. I still want the original root back. That's the bit the `Option[T]` coming back up through [`Edit`](../src/Schemes.scala) buys me.
+For Titanic pruning, `elgot` is clean and direct - the cached `minAlpha` tells us upfront whether there's any work left in a subtree. Slack insertion is trickier: you might walk all the way down to a leaf before discovering you're re-inserting an identical path, and you *still* want the original root back untouched. That bottom-up `Option[T]` signal is what [`Edit`](../src/Schemes.scala) buys us.
 
-The checks compare all three alternatives with the main implementation on a no-op and all nine pruning passes. They check the shape, questions, labels, predictions, costs and reference identity of skipped subtrees.
+The checks run all three alternatives against `pruneAt` on a no-op and across all nine pruning passes, verifying tree shape, questions, edge labels, predictions, costs, and reference equality (`eq`) on every skipped subtree.
 
-## How many questions did I ask?
+## How many questions did we ask?
 
-There's a less obvious ambiguity in that question. The policy contains five question nodes. If I follow each of the four covered paths once, how many answers will I have supplied?
+There's a sneaky ambiguity in that question. Our Slack policy has five question nodes in total. If we walk each of the four covered paths once, how many answers do we end up supplying?
 
-I could enumerate the paths and add up their lengths. Or I could observe that a question adds one to the length of every covered path below it. Conveniently, `statistics` already tells me how many of those there are.
+We could enumerate all the paths and sum their lengths. Or notice something cleaner: every question node adds 1 to the length of *every* covered path passing through it. And conveniently, our `statistics` algebra already counts how many covered paths sit beneath each node!
 
 ```scala
 zygo[L, Model, Stats, Int](tree)(statistics) {
@@ -90,20 +90,20 @@ zygo[L, Model, Stats, Int](tree)(statistics) {
 }
 ```
 
-I get 11, i.e. 1 + 3 + 3 + 4. A hole contributes zero. This calculation weights every covered path equally. For expected latency I'd probably want the frequencies with which people take those paths.
+That gives us `11` (`1 + 3 + 3 + 4`). Holes contribute zero. (This weights every covered path equally; for real expected latency you'd weight each path by how often traffic actually hits it.)
 
-A *zygomorphism* lets the main algebra use the results of an auxiliary fold. In [the implementation](Refactorings.scala) the carrier of a single `cata` is `(B, A)`. The auxiliary algebra sees only the `B`s. The main one sees both. Unlike `para` I can now throw away the original child.
+That's a *zygomorphism*: a main fold that gets to read the results of an auxiliary fold at every step. In [Refactorings.scala](Refactorings.scala), it's just a single `cata` whose carrier is `(B, A)` - the auxiliary algebra sees only the `B`s, the main algebra sees both, and unlike `para` we don't have to keep the original child subtree around.
 
 ## A few things to try
 
-* The auxiliary fold in `totalQuestions` already counts the holes. Change the main algebra to include `stats.missing` in the sum. The sum of all six leaf depths should be 18. Which two paths added seven?
-* Instrument `grow` in `compare`. On the first real pruning pass, how many calls do `apo` and `elgot` save compared with the bottom-up version? Count calls to `skip` separately.
-* Define two summary algebras returning `Int`. Can you prevent a value produced by one from being edited with the other? Try putting an opaque type inside a class that owns the algebra.
-* Look at `TestEquality` in [the Haskell insertion code](../haskell/src/Decisions.hs). The Scala example relies on the closed question enums having sensible equality. What evidence should you ask for if you open up the family?
+* `totalQuestions`'s auxiliary fold already counts holes. Update the main algebra to include `stats.missing` as well - the sum across all six leaf depths should jump to `18`. Which two paths added `7`?
+* Instrument `grow` inside `compare`. On the first real pruning pass, how many calls do `apo` and `elgot` avoid compared to `bottomUp`? Count calls to `skip` separately too.
+* Write two different summary algebras that both return `Int`. How could you stop a tree built with one from being edited with the other? Try wrapping the annotation in an `opaque type` scoped to a class that owns the algebra.
+* Check out `TestEquality` in [the Haskell insertion code](../haskell/src/Decisions.hs). Our Scala code relies on closed question enums having sensible equality. What evidence would you ask the compiler for if the question family were open?
 
 ## Further reading
 
-* [Matryoshka's catalogue of schemes](https://github.com/precog/matryoshka) and [Droste](https://github.com/higherkindness/droste).
+* [Matryoshka's catalog of schemes](https://github.com/precog/matryoshka) and [Droste](https://github.com/higherkindness/droste).
 * Hinze, Wu and Gibbons, [Unifying Structured Recursion Schemes](https://www.cs.ox.ac.uk/publications/publication8034-abstract.html) and [Conjugate Hylomorphisms](https://www.cs.ox.ac.uk/people/nicolas.wu/papers/Hylomorphisms.pdf).
 * Edward Kmett, [Elgot (Co)Algebras](https://ekmett.github.io/reader/2008/elgot-coalgebras/index.html).
 * Visser and Löh, [Generic Storage in Haskell, §4.5](https://www.andres-loeh.de/GenericStorage/wgp10-genstorage.pdf#page=7), for sharing annotated subtrees.

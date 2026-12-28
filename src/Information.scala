@@ -1,10 +1,12 @@
-/** The only way to obtain one is to normalize finite nonnegative mass.
-  * Repeated observations are combined before entropy is measured.
-  */
+/** Discrete probability distributions and information gain shared by Akinator and Titanic. */
 object Information:
+
   enum Invalid:
     case BadWeight, NoMass, Overflow
 
+  /** Normalized discrete distribution over finite, nonnegative weights.
+    * Repeated observations are aggregated before measuring entropy.
+    */
   final class Distribution[A] private (val entries: Vector[(A, Double)]):
     def entropy: Double =
       entries.iterator.collect { case (_, p) if p > 0 => -p * math.log(p) / math.log(2) }.sum
@@ -24,11 +26,11 @@ object Information:
           val ps = weights.map(_._1).distinct.map(a => a -> (grouped(a) / total))
           Right(new Distribution(ps.filter(_._2 > 0)))
 
-    // Internal assertions for distributions derived from already validated data.
+    // For distributions built from already-validated internal data.
     def checked[A](weights: Vector[(A, Double)]): Distribution[A] =
       from(weights).fold(e => throw new IllegalArgumentException(e.toString), identity)
 
-  /** Scores within tolerance are tied. Prefer the first candidate in input order. */
+  /** Pick the highest-scoring candidate, breaking ties within tolerance by input order. */
   def best[A](candidates: Vector[A])(score: A => Double): Option[(A, Double)] =
     val ranked = candidates.map(a => a -> score(a)).filter(_._2.isFinite)
     ranked.map(_._2).maxOption.flatMap(max => ranked.find(_._2 >= max - 1e-12))

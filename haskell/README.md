@@ -1,6 +1,6 @@
 # Pushing on decision trees in Haskell
 
-Run from this directory with GHC and Cabal. The checks and the guessing game work offline once Cabal has fetched the dependencies.
+Run from this directory with GHC and Cabal. Once Cabal fetches the dependencies, both the checks and the guessing game run completely offline:
 
 ```sh
 cabal update
@@ -8,28 +8,28 @@ cabal run decisions
 cabal run decisions -- --play
 ```
 
-Tested with GHC 9.6.7, cabal-install 3.12.1.0, free 5.2 and recursion-schemes 5.2.3. Use `y`, `n` or `?` when playing. Try three yeses and then six abstentions.
+Tested with GHC 9.6.7, cabal-install 3.12.1.0, `free` 5.2, and `recursion-schemes` 5.2.3. Answer with `y`, `n`, or `?` when playing - try three yeses, then try six abstentions (`?`).
 
 [Back to the Scala walkthrough](../README.md) · [Bonus chapter](../bonus/README.md)
 
 ## What changed in translation?
 
-Start in [Decisions.hs](src/Decisions.hs). A question `q x` determines the type of the answer `x`. The constructor of `Branch` hides that type and retains the evidence needed to enumerate its values. The example uses closed, finite enums with lawful ordering and enumeration. The module hides the constructor and populates every label in `fork`, so the interpreter can look up any such answer. Don't substitute a partial enum or an unbounded domain here.
+Start in [Decisions.hs](src/Decisions.hs). Just like in Scala, a question `q x` pins down the type of its answer `x`. The `Ask` constructor of `Branch` hides `x` existentially while keeping the `Ord`, `Bounded`, and `Enum` dictionaries needed to enumerate every valid answer. Because `Decisions` doesn't export `Ask` and `fork` populates every value in `[minBound .. maxBound]`, the interpreter can look up any answer safely. The examples stick to closed, finite enums with lawful ordering and enumeration - don't plug in a partial enum or an unbounded type here.
 
-The ordinary tree is `Free (Branch q) a`. Its one-layer view is `FreeF (Branch q) a`. Haskell's `Base` type family assigns a single base functor to a type. For a `Cofree` tree that base includes the annotation. We want the same logical layer for both trees, so we pass the two operations explicitly in a `Store`. A cached store derives the parent annotation from its children. Use the same store on every edit.
+Our plain tree is `Free (Branch q) a`, and its single-layer view is `FreeF (Branch q) a`. Here's one place where Haskell pushes back a little: `recursion-schemes` uses the `Base` type family to attach a single base functor to each type, and for `Cofree` that base includes the annotation itself. Since we want the *same* logical layer `Layer q a` for both plain `Free` and annotated `Cofree` trees, we bundle projection and embedding explicitly into a small `Store` record. A `cached` store computes each parent annotation from its children's heads (just make sure to pass the same store into every edit).
 
-1. [Slack](src/Slack.hs) composes typed paths with `foldM`. Pattern matching on `Just Refl` proves two answer types coincide. The instance checks the actual question as well. Try substituting `Muted :-> Mentions` for a step. GHC rejects it.
-2. [The guessing game](src/Guessing.hs) offers three views of one strategy. Keep the tree with `ana step initial`, play it with `cata (interpret ask) tree`, or fuse them with `hylo (interpret ask) step initial`. The lazy map stores suspended children and the interpreter demands one. The test makes every unselected transition throw if forced. An algebra that sums all children still visits the entire tree.
-3. [Titanic](src/Titanic.hs) reuses [information gain](src/Information.hs) and learns the tree with `hylo roll step`. Setting `roll` to the cached builder computes pruning costs directly. Its edit removes questions using the same traversal that added them in Slack.
+1. [Slack](src/Slack.hs) builds policies from typed paths using `foldM`. Here Haskell gives us something nicer than Scala's runtime equality check: pattern matching on `Just Refl` via `TestEquality` proves to the compiler that two questions share the same answer type (while still checking that they're the exact same question). Try writing `Muted :-> Mentions` in a step - GHC refuses to compile it.
+2. [The guessing game](src/Guessing.hs) is where laziness really shows up. We get all three modes from the same `step` coalgebra: build the tree with `ana step initial`, play an existing tree with `cata (interpret ask) tree`, or fuse them directly with `hylo (interpret ask) step initial`. Because `Data.Map.Lazy` holds suspended children, `interpret` only forces the single branch matching the user's answer! The test suite proves this by wiring every unselected branch to throw `error "forced sibling"` if evaluated. (An algebra that summarizes every child, like counting nodes, still traverses the whole tree.)
+3. [Titanic](src/Titanic.hs) reuses [Information.hs](src/Information.hs) unchanged and trains the tree with `hylo roll step`. Passing `build model` as `roll` computes pruning costs on the fly during construction, and `prune` removes splits using the exact same `edit` traversal that inserted paths in Slack.
 
-The package [recursion-schemes](https://hackage.haskell.org/package/recursion-schemes-5.2.3/docs/Data-Functor-Foldable.html#v:elgot) supplies `elgot`. In `edit`, the outer choice stops or continues. The result type `Either e (Maybe t)` distinguishes failure, no change and replacement. `Compose f ((,) t)` keeps the old child beside its recursive result. The join traverses those results to propagate errors. Skipped edges still take work, but their subtrees stay closed.
+For `edit`, we pull `elgot` straight from [recursion-schemes](https://hackage.haskell.org/package/recursion-schemes-5.2.3/docs/Data-Functor-Foldable.html#v:elgot). The outer `Either` decides whether to short-circuit or descend, while the result `Either e (Maybe t)` distinguishes a domain conflict, a no-op, and a replacement. `Compose f ((,) t)` keeps each original child paired with its recursive result so `join` can traverse for errors and only rebuild when a child actually changed. Skipped edges still allocate a tiny wrapper, but their subtrees stay untouched.
 
 ## Comparing the ports
 
-The [Titanic data](https://github.com/zainab-ali/titanic) are the same seven-column extract as in the Scala project. The parser targets that unquoted extract. It treats blank ages as adult and blank ports as Southampton. To compare the same passengers, split.txt contains the zero-based permutation generated with Scala 3.8.4 using `new scala.util.Random(42).shuffle((0 until 1309).toVector)`. The first 785 rows train the model, the next 262 select it and the last 262 test it. Selection breaks ties in favor of fewer leaves.
+Both ports use the exact same seven-column extract of [Zainab's Titanic data](https://github.com/zainab-ali/titanic), with the parser tailored to that unquoted CSV (blank ages default to `Adult`, blank ports to `Southampton`). So both ports see the exact same train/validation/test passengers, `split.txt` freezes the zero-based shuffle produced by Scala 3.8.4's `new scala.util.Random(42).shuffle((0 until 1309).toVector)`: the first 785 rows train, the next 262 validate, and the last 262 test, breaking validation ties in favor of fewer leaves.
 
-The checks cover 65 Slack subset/order combinations, all 32 contexts before and after the extra rule, all six simulated characters, lazy branch selection, and the pruning sequence. Both languages produced identical predictions for all 1,309 passengers at each of the ten pruning stages. The selected tree has ten leaves, with 200 correct on validation and 208 on test. The greedy tree has 89 leaves, with 200 and 206 correct respectively. This is a single split.
+The Haskell checks exercise 65 Slack subset/order combinations, all 32 contexts before and after the DnD-override rule, all six simulated Akinator characters, lazy branch selection, and the full Titanic pruning sequence. Both ports produce identical predictions for all 1,309 passengers across all ten pruning stages: the greedy tree has 89 leaves (200/262 validation, 206/262 test), and the selected tree has 10 leaves (200/262 validation, 208/262 test) - keeping in mind this is a single split.
 
-The two examples agree on the supplied data. Their input handling differs. Scala rejects an empty training set, whereas the Haskell example starts with a fallback of `Died`. The Haskell scoring code assumes valid weights and finite scores. The console in Haskell treats end of input as an abstention, whereas Scala ends the game.
+While the two ports agree on the data, their boundary behavior differs slightly: Scala rejects an empty training set upfront, whereas Haskell falls back to `Died`; Haskell's scoring code assumes valid weights and finite scores; and on EOF at the console, Haskell treats it as an abstention (`Unknown`), whereas Scala exits the game.
 
-The Haskell code uses ordinary lazy recursion schemes. The Scala 10,000-level stress test exercises Scala's trampolining and does not establish a general stack guarantee for arbitrary Haskell folds.
+Finally, the Haskell port uses standard lazy recursion schemes directly. The 10,000-level stress test in the Scala project specifically exercises Scala's `Eval` trampolining and isn't meant as a general stack-safety guarantee for arbitrary Haskell folds.

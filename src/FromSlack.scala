@@ -7,10 +7,13 @@ import Slack.{Facts, Fact, Preference}
 import Slack.given
 import Slack.Fact.*
 
-/** A complete model of the small slice; the composed policy in Slack is partial.
-  * The policy supplies the questions. The caller supplies the answers.
+/** Complete warm-up model for a small slice of Slack's notification flowchart.
+  * Starts from a plain continuation tree, lifts it to Free, then unfolds it with ana.
   */
 object FromSlack:
+
+  // --- Continuation tree -> Free ---
+
   enum Tree:
     case Leaf(outcome: Boolean)
     case Node[X](fact: Fact[X], next: X => Tree) extends Tree
@@ -34,16 +37,19 @@ object FromSlack:
     case Leaf(result) => result
     case Node(fact, next) => choose(next(ask(fact)))(ask)
 
-  // The same continuation is the argument to flatMap.
+  // Node's continuation (X => Tree) is already the callback shape of Free.flatMap.
   def toProgram(tree: Tree): Free[Fact, Boolean] = tree match
     case Leaf(value) => Free.pure(value)
     case Node(q, next) => Free.liftF(q).flatMap(a => toProgram(next(a)))
 
   val program = toProgram(notifications)
 
+  // --- Explicit stages -> Coalgebra ---
+
   enum Stage:
     case Start, CheckDnD, CheckOverride, CheckChannel, CheckMention
     case Finish(result: Boolean)
+
   import Stage.*
 
   type L[R] = View[Fact, Boolean, R]
@@ -66,6 +72,7 @@ object FromSlack:
     val explicit = tabulate(program)
     val paths = routes(tree.map(Option(_)))
     assert(routes(explicit.map(Option(_))) == paths)
+
     for
       pref <- Preference.values
       muted <- List(false, true)
@@ -77,6 +84,7 @@ object FromSlack:
       val expected = !muted && (!dnd || overrideDnD) && (pref == Preference.Everything || mention)
       val ask = Slack.reader(facts)
       val alg = select[Fact, Boolean](ask)
+
       assert(choose(notifications)(ask) == expected)
       assert(program.foldMap(ask) == expected)
       assert(run(explicit)(ask) == Right(expected))
@@ -90,4 +98,5 @@ object FromSlack:
       def agrees[X](s: Step[Fact, X]): Boolean = ask(s.question) == s.answer
       assert(paths.filter(_.steps.forall(agrees(_))) == Vector(Path(steps, decision)))
       assert(run(explicit)(explain(ask)).run == (steps, Right(decision)))
+
     println("Slack warm-up: Id, Writer and the tree interpreters agree on all 32 inputs. Each trace matches the selected route.")

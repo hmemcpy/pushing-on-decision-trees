@@ -24,9 +24,6 @@ object Decisions:
 
   // --- Finite answer spaces and validated branches ---
 
-  trait AnswerSpace[Q[_]]:
-    def values[X](question: Q[X]): Vector[X]
-
   enum Error:
     case EmptyDomain, DuplicateAnswer, OutsideDomain, MissingAnswer
     case DifferentQuestions, PathEndsAtBranch, PathPastLeaf, ConflictingOutcome
@@ -54,8 +51,8 @@ object Decisions:
         val edges = children
 
     def checked[Q[_], A, R](q: Q[A], children: Vector[(A, R)])
-        (using space: AnswerSpace[Q]): Either[Error, Branch[Q, R]] =
-      val values = space.values(q)
+        (using space: Q ~> Finite): Either[Error, Branch[Q, R]] =
+      val values = space(q).values
       val keys = children.map(_._1)
       val domain = values.toSet
       if domain.isEmpty then Left(Error.EmptyDomain)
@@ -68,8 +65,8 @@ object Decisions:
         Right(make(q, values.map(a => a -> byAnswer(a))))
 
     def tabulate[Q[_], A, R](q: Q[A])(f: A => R)
-        (using space: AnswerSpace[Q]): Either[Error, Branch[Q, R]] =
-      checked(q, space.values(q).map(a => a -> f(a)))
+        (using space: Q ~> Finite): Either[Error, Branch[Q, R]] =
+      checked(q, space(q).values.map(a => a -> f(a)))
 
     given traverseBranch[Q[_]]: Traverse[[R] =>> Branch[Q, R]] with
       override def map[R, B](b: Branch[Q, R])(f: R => B) = b.map(f)
@@ -102,19 +99,19 @@ object Decisions:
     }
 
   // Convenience builder for closed enums; external edge tables should call Branch.checked.
-  def choices[Q[_]: AnswerSpace, X, R](q: Q[X])(f: X => R): Branch[Q, R] =
+  def choices[Q[_], X, R](q: Q[X])(f: X => R)(using Q ~> Finite): Branch[Q, R] =
     Branch.tabulate(q)(f).fold(e => throw new IllegalArgumentException(e.toString), identity)
 
   // --- Tabulation and evaluation ---
 
+  def branch[Q[_]](using Q ~> Finite): Q ~> ([A] =>> Tree[Q, A]) =
+    new (Q ~> ([A] =>> Tree[Q, A])):
+      def apply[A](q: Q[A]): Tree[Q, A] =
+        Free.liftF[[R] =>> Branch[Q, R], A](choices(q)(identity))
+
   /** Lift a Free program into an inspectable tree by tabulating each question on demand. */
-  def tabulate[Q[_]: AnswerSpace, A](script: Free[Q, A]): Tree[Q, A] =
-    type B[R] = Branch[Q, R]
-    Free.defer[B, A](
-      script.mapK(new (Q ~> B):
-        def apply[X](q: Q[X]): B[X] = choices(q)(identity)
-      )
-    )
+  def tabulate[Q[_], A](script: Free[Q, A])(using Q ~> Finite): Tree[Q, A] =
+    Free.defer[[R] =>> Branch[Q, R], A](script.foldMap(branch[Q]))
 
   /** Strict fold over an explicit tree; expects an in-domain answer at every node. */
   def select[Q[_], A](ask: Q ~> Id): Algebra[[X] =>> View[Q, A, X], A] = Algebra {
@@ -150,9 +147,9 @@ object Decisions:
   // --- Incremental policy composition ---
 
   // Relies on stable equality and a single answer type per question value (true for our
-  // closed enums). For open indexed families, require type-equality evidence (see Haskell port).
+  // enums and schema fields). For open indexed families, require type-equality evidence (see Haskell port).
   def insert[Q[_], A, T](tree: T, path: Path[Q, A])(
-      using space: AnswerSpace[Q],
+      using space: Q ~> Finite,
       p: Project[[R] =>> View[Q, Option[A], R], T],
       e: Embed[[R] =>> View[Q, Option[A], R], T]
   ): Either[Error, T] =
@@ -181,19 +178,22 @@ object Decisions:
         case (Right(b), first :: rest) => descend(b, first, rest)
     }
 
-  def compose[Q[_]: AnswerSpace, A, T](paths: Vector[Path[Q, A]])(
-      using p: Project[[R] =>> View[Q, Option[A], R], T],
+  def compose[Q[_], A, T](paths: Vector[Path[Q, A]])(
+      using space: Q ~> Finite, p: Project[[R] =>> View[Q, Option[A], R], T],
       e: Embed[[R] =>> View[Q, Option[A], R], T]
   ): Either[Error, T] =
     val empty = e.algebra(Left(None))
     paths.foldLeftM(empty)((tree, path) => insert(tree, path))
 
   def routes[Q[_], A](tree: Policy[Q, A]): Vector[Path[Q, A]] =
-    type L[R] = View[Q, Option[A], R]
-    val collect = Algebra[L, Vector[Path[Q, A]]] {
-      case Left(value) => value.toVector.map(a => Path(Vector.empty, a))
+    cata(tree)(collectPaths[Q, Option[A], A](_.toVector))
+
+  // The same fold works on annotated trees and can project just the label at a leaf.
+  def collectPaths[Q[_], V, A](leaf: V => Vector[A]): Algebra[[R] =>> View[Q, V, R], Vector[Path[Q, A]]] =
+    type L[R] = View[Q, V, R]
+    Algebra[L, Vector[Path[Q, A]]] {
+      case Left(value) => leaf(value).map(a => Path(Vector.empty, a))
       case Right(b) => b.edges.flatMap { (answer, paths) =>
         paths.map(p => p.copy(steps = Step(b.question, answer) +: p.steps))
       }
     }
-    cata(tree)(collect)

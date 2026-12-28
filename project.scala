@@ -2,3 +2,4 @@
 //> using dep "io.higherkindness::droste-core:0.10.0"
 //> using dep "org.typelevel::cats-free:2.13.0"
 //> using dep "org.typelevel::cats-effect:3.5.7"
+//> using dep "org.business4s::decisions4s-core:0.2.1"

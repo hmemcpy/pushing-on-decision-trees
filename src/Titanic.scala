@@ -1,3 +1,4 @@
+import decisions4s.{HKD, LiteralShow}
 import scala.util.{Random, Using}
 import cats.{Id, ~>}
 import cats.free.Cofree
@@ -14,56 +15,35 @@ object Titanic:
 
   // --- Domain model ---
 
-  enum Sex:
+  enum Sex derives Finite:
     case Female, Male
-  enum Age:
+  enum Age derives Finite:
     case Child, Adult, Elder
-  enum Ticket:
+  enum Ticket derives Finite:
     case First, Second, Third
-  enum Family:
+  enum Family derives Finite:
     case Single, Small, Large
-  enum Port:
+  enum Port derives Finite:
     case Southampton, Cherbourg, Queenstown
   enum Label:
     case Survived, Died
 
-  enum Question[A]:
-    case Gender extends Question[Sex]
-    case AgeBracket extends Question[Age]
-    case TicketClass extends Question[Ticket]
-    case FamilySize extends Question[Family]
-    case HasCabin extends Question[Boolean]
-    case Embarked extends Question[Port]
-
-  import Question.*
   import Label.*
 
-  given AnswerSpace[Question] with
-    def values[A](q: Question[A]): Vector[A] = q match
-      case Gender      => Sex.values.toVector
-      case AgeBracket  => Age.values.toVector
-      case TicketClass => Ticket.values.toVector
-      case FamilySize  => Family.values.toVector
-      case HasCabin    => Vector(true, false)
-      case Embarked    => Port.values.toVector
+  case class Passenger[F[_]](
+      sex: F[Sex],
+      age: F[Age],
+      ticket: F[Ticket],
+      family: F[Family],
+      cabin: F[Boolean],
+      port: F[Port]
+  ) derives HKD
 
-  case class Passenger(
-      sex: Sex,
-      age: Age,
-      ticket: Ticket,
-      family: Family,
-      cabin: Boolean,
-      port: Port
-  ):
-    def answer[A](q: Question[A]): A = q match
-      case Gender      => sex
-      case AgeBracket  => age
-      case TicketClass => ticket
-      case FamilySize  => family
-      case HasCabin    => cabin
-      case Embarked    => port
+  val schema: Schema[Passenger] = new Schema[Passenger]
+  export schema.{Question, reader, questions as q}
+  given (Question ~> Finite) = reader(HKD.gatherGivens[Passenger, Finite])
 
-  case class Example(passenger: Passenger, label: Label)
+  case class Example(passenger: Passenger[Id], label: Label)
 
   case class Counts(survived: Int, died: Int):
     def +(other: Counts): Counts =
@@ -78,7 +58,7 @@ object Titanic:
   type L[R] = View[Question, Prediction, R]
 
   val questions: Vector[Question[?]] =
-    Vector(Gender, AgeBracket, TicketClass, FamilySize, HasCabin, Embarked)
+    Vector(q.sex, q.age, q.ticket, q.family, q.cabin, q.port)
 
   // --- Greedy training coalgebra ---
 
@@ -87,12 +67,12 @@ object Titanic:
     Counts(yes, rows.size - yes)
 
   def gain[X](rows: Vector[Example], q: Question[X]): Double =
-    Information.gain(Distribution.checked(rows.map(e => (e.label, e.passenger.answer(q)) -> 1.0)))
+    Information.gain(Distribution.checked(rows.map(e => (e.label, q.extract(e.passenger)) -> 1.0)))
 
   case class Training(rows: Vector[Example], remaining: Vector[Question[?]], fallback: Label)
 
   private def split[X](q: Question[X], state: Training, fallback: Label): L[Training] =
-    val groups = state.rows.groupBy(_.passenger.answer(q))
+    val groups = state.rows.groupBy(e => q.extract(e.passenger))
     val next = state.remaining.filterNot(_ == q)
     Right(choices(q)(a => Training(groups.getOrElse(a, Vector.empty), next, fallback)))
 
@@ -112,9 +92,6 @@ object Titanic:
       (using Embed[L, T]): T =
     require(rows.nonEmpty)
     ana[L, Training, T](Training(rows, features, counts(rows).majority))(strategy)
-
-  def reader(p: Passenger): Question ~> Id = new (Question ~> Id):
-    def apply[X](q: Question[X]): X = p.answer(q)
 
   // --- Cost-complexity annotations and weakest-link pruning ---
 
@@ -170,9 +147,14 @@ object Titanic:
         Some((t, next))
     }.toVector
 
-  def predict[T](model: T, p: Passenger)(using Project[L, T]): Label =
+  def predict[T](model: T, p: Passenger[Id])(using Project[L, T]): Label =
     evaluate[Question, Id, T, Prediction](model)(reader(p))
       .fold(e => sys.error(e.toString), _.label)
+
+  def decisionTable(model: Annotated) =
+    import Tables.given
+    val rows = cata(model)(collectPaths[Question, Prediction, Label](p => Vector(p.label)))
+    Tables.single(schema, "Survival")(rows, HKD.gatherGivens[Passenger, LiteralShow])
 
   def accuracy[T](model: T, rows: Vector[Example])(using Project[L, T]): Double =
     require(rows.nonEmpty, "An evaluation sample must be nonempty")
@@ -215,7 +197,7 @@ object Titanic:
       case ""  => (Port.Southampton, true)
       case _   => bad()
 
-    val example = Example(Passenger(sex, age, ticket, family, bit(a(4)), port), if bit(a(6)) then Survived else Died)
+    val example = Example(Passenger[Id](sex, age, ticket, family, bit(a(4)), port), if bit(a(6)) then Survived else Died)
     (example, missingAge, missingPort)
 
   def readSample(path: String): Sample =
@@ -235,12 +217,12 @@ object Titanic:
     val (validation, test) = rest.splitAt(rest.size / 2)
     (training, validation, test)
 
-  def check(path: String, checkFixture: Boolean = false): Unit =
+  def check(path: String, checkFixture: Boolean = false, showTable: Boolean = false): Unit =
     val Sample(rows, missingAges, missingPorts) = readSample(path)
     val (training, validation, test) = splitSample(rows)
 
     val baseline = train[Annotated](training, Vector.empty)
-    val gender = train[Annotated](training, Vector(Gender))
+    val gender = train[Annotated](training, Vector(q.sex))
     val greedy = train[Annotated](training)
     val candidates = pruningCandidates(greedy)
 
@@ -248,6 +230,25 @@ object Titanic:
       sample.count(e => predict(t, e.passenger) == e.label)
 
     val pruned = candidates.maxBy(t => (correct(t, validation), -t.head.leaves))
+
+    // Compare the table and the tree even for passengers absent from the data.
+    val table = decisionTable(pruned)
+    if showTable then
+      println("\n### Titanic (pruned classifier)\n")
+      println(decisions4s.markdown.MarkdownRenderer.render(table))
+      println()
+    assert(table.rules.size == pruned.head.leaves)
+    for
+      sex <- Sex.values
+      age <- Age.values
+      ticket <- Ticket.values
+      family <- Family.values
+      cabin <- Vector(true, false)
+      port <- Port.values
+    do
+      val p = Passenger[Id](sex, age, ticket, family, cabin, port)
+      assert(table.evaluateSingle(p).output.map(_.map(_.decision)) == Right(Some(predict(pruned, p))))
+    println(s"Titanic: ${table.rules.size} Decisions4s rules agree on all 324 passenger profiles.")
 
     // 1. Fused training + annotation matches two-pass construction at every node.
     val plain = train[Model](training)

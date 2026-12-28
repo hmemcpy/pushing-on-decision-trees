@@ -1,50 +1,46 @@
-import cats.{Id, ~>}
+import cats.{Id, Monad, ~>}
 import cats.free.Free
+import cats.syntax.all.*
 import higherkindness.droste.Coalgebra
 import Decisions.*, Decisions.given
+import Expressions.*, Expressions.given
 import Schemes.*
-import Slack.{Facts, Fact, Preference}
+import Slack.{Facts, Fact, Preference, q, reader, fields}
 import Slack.given
-import Slack.Fact.*
 
-/** Complete warm-up model for a small slice of Slack's notification flowchart.
-  * Starts from a plain continuation tree, lifts it to Free, then unfolds it with ana.
-  */
+/** From a Boolean policy to an expression, then to questions and their interpreters. */
 object FromSlack:
+  def notifyUser(f: Facts[Id]): Boolean =
+    !f.muted && (!f.dnd || f.overrideDnD) &&
+      (f.preference == Preference.Everything || f.directMessage || f.mention)
 
-  // --- Continuation tree -> Free ---
+  type E = Expr[Test[Fact, ?]]
+  def atom(question: Fact[Boolean]): E = variable(Test(question, identity))
 
-  enum Tree:
-    case Leaf(outcome: Boolean)
-    case Node[X](fact: Fact[X], next: X => Tree) extends Tree
+  lazy val available = !atom(q.muted) && (!atom(q.dnd) || atom(q.overrideDnD))
+  lazy val everything: E = variable(Test(q.preference, _ == Preference.Everything))
+  lazy val relevant = everything || atom(q.directMessage) || atom(q.mention)
+  lazy val notifications = available && relevant
 
-  import Tree.*
+  // Reify the order in which the expression asks questions.
+  type Program[A] = Free[Fact, A]
+  lazy val program: Program[Boolean] = interpret(notifications)(Free.liftK[Fact])
 
-  val preferences = Node(Channel, {
-    case Preference.Everything => Leaf(true)
-    case Preference.Mentions =>
-      Node(DirectMessage, dm =>
-        if dm then Leaf(true)
-        else Node(Mention, mentioned => Leaf(mentioned)))
-  })
+  def fromProgram[F[_]: Monad](facts: Facts[F]): F[Boolean] =
+    program.foldMap(reader(facts))
 
-  val notifications = Node(Muted, muted =>
-    if muted then Leaf(false)
-    else Node(InDnD, dnd =>
-      if !dnd then preferences
-      else Node(DnDOverride, overrideDnD =>
-        if overrideDnD then preferences else Leaf(false))))
+  object BooleanOps:
+    extension [F[_]: Monad](a: F[Boolean])
+      def unary_! : F[Boolean] = a.map(!_)
+      def &&(b: => F[Boolean]): F[Boolean] = a.ifM(b, false.pure[F])
+      def ||(b: => F[Boolean]): F[Boolean] = a.ifM(true.pure[F], b)
 
-  def choose(tree: Tree)(ask: Fact ~> Id): Boolean = tree match
-    case Leaf(result) => result
-    case Node(fact, next) => choose(next(ask(fact)))(ask)
-
-  // Node's continuation (X => Tree) is already the callback shape of Free.flatMap.
-  def toProgram(tree: Tree): Free[Fact, Boolean] = tree match
-    case Leaf(value) => Free.pure(value)
-    case Node(q, next) => Free.liftF(q).flatMap(a => toProgram(next(a)))
-
-  val program = toProgram(notifications)
+  // Write the policy directly in its final encoding. Id needs neither syntax tree.
+  def policy[F[_]: Monad](ask: Facts[F]): F[Boolean] =
+    import BooleanOps.*
+    def available = !ask.muted && (!ask.dnd || ask.overrideDnD)
+    def relevant = ask.preference.map(_ == Preference.Everything) || ask.directMessage || ask.mention
+    available && relevant
 
   // --- Explicit stages -> Coalgebra ---
 
@@ -57,16 +53,16 @@ object FromSlack:
   type L[R] = View[Fact, Boolean, R]
   type Model = Decisions.Tree[Fact, Boolean]
 
-  val next = Coalgebra[L, Stage] {
-    case Start => Right(choices(Muted)(a => if a then Finish(false) else CheckDnD))
-    case CheckDnD => Right(choices(InDnD)(a => if a then CheckOverride else CheckChannel))
-    case CheckOverride => Right(choices(DnDOverride)(a => if a then CheckChannel else Finish(false)))
-    case CheckChannel => Right(choices(Channel) {
+  lazy val next = Coalgebra[L, Stage] {
+    case Start => Right(choices(q.muted)(a => if a then Finish(false) else CheckDnD))
+    case CheckDnD => Right(choices(q.dnd)(a => if a then CheckOverride else CheckChannel))
+    case CheckOverride => Right(choices(q.overrideDnD)(a => if a then CheckChannel else Finish(false)))
+    case CheckChannel => Right(choices(q.preference) {
       case Preference.Everything => Finish(true)
       case Preference.Mentions => CheckDirectMessage
     })
-    case CheckDirectMessage => Right(choices(DirectMessage)(a => if a then Finish(true) else CheckMention))
-    case CheckMention => Right(choices(Mention)(a => Finish(a)))
+    case CheckDirectMessage => Right(choices(q.directMessage)(a => if a then Finish(true) else CheckMention))
+    case CheckMention => Right(choices(q.mention)(a => Finish(a)))
     case Finish(result) => Left(result)
   }
 
@@ -74,7 +70,26 @@ object FromSlack:
     val tree = ana[L, Stage, Model](Start)(next)
     val explicit = tabulate(program)
     val paths = routes(tree.map(Option(_)))
-    assert(routes(explicit.map(Option(_))) == paths)
+    val viaExpr = interpret(notifications)(branch[Fact])
+    val directTree = policy(fields(branch[Fact]))
+    val roundTrip = fromProgram(fields(Free.liftK[Fact]))
+    val reified = policy(fields(Free.liftK[Fact]))
+    for candidate <- Vector(explicit, viaExpr, directTree, tabulate(roundTrip), tabulate(reified)) do
+      assert(routes(candidate.map(Option(_))) == paths)
+    assert(paths.size == 10)
+    val table = Slack.table(paths)
+    // Variable substitution (expression flatMap) and short-circuiting (program flatMap).
+    val named = variable("available") && variable("relevant")
+    val expanded = named.flatMap {
+      case "available" => available
+      case "relevant"  => relevant
+      case name => sys.error(name)
+    }
+    assert(routes(interpret(expanded)(branch[Fact]).map(Option(_))) == paths)
+    val unexpected = new (Fact ~> Id):
+      def apply[A](q: Fact[A]): A = sys.error(s"Unexpected question $q")
+    assert(!interpret(literal[Test[Fact, ?]](false) && atom(q.muted))(unexpected))
+    assert(interpret(literal[Test[Fact, ?]](true) || atom(q.mention))(unexpected))
 
     for
       pref <- Preference.values
@@ -84,12 +99,16 @@ object FromSlack:
       directMessage <- List(false, true)
       mention <- List(false, true)
     do
-      val facts = Facts(pref, muted, dnd, overrideDnD, directMessage, mention)
-      val expected = !muted && (!dnd || overrideDnD) && (pref == Preference.Everything || directMessage || mention)
+      val facts = Facts[Id](pref, muted, dnd, overrideDnD, directMessage, mention)
+      val expected = notifyUser(facts)
       val ask = Slack.reader(facts)
       val alg = select[Fact, Boolean](ask)
 
-      assert(choose(notifications)(ask) == expected)
+      assert(fields(ask) == facts)
+      assert(interpret(notifications)(ask) == expected)
+      assert(policy(facts) == expected && fromProgram(facts) == expected)
+      assert(Slack.ordered.evaluateFirst(facts).output.map(_.decision) == Some(expected))
+      assert(table.evaluateSingle(facts).output.map(_.map(_.decision)) == Right(Some(expected)))
       assert(program.foldMap(ask) == expected)
       assert(run(explicit)(ask) == Right(expected))
       assert(cata(explicit)(alg) == expected)
@@ -99,8 +118,13 @@ object FromSlack:
 
       val (steps, decision) = program.foldMap(explain(ask)).run
       assert(decision == expected)
+      val trace = explain(ask)
+      assert(interpret(notifications)(trace).run == (steps, decision))
+      assert(policy(fields(trace)).run == (steps, decision))
+      assert(roundTrip.foldMap(trace).run == (steps, decision))
+      assert(run(directTree)(trace).run == (steps, Right(decision)))
       def agrees[X](s: Step[Fact, X]): Boolean = ask(s.question) == s.answer
       assert(paths.filter(_.steps.forall(agrees(_))) == Vector(Path(steps, decision)))
       assert(run(explicit)(explain(ask)).run == (steps, Right(decision)))
 
-    println("Slack warm-up: Id, Writer and the tree interpreters agree on all 64 inputs. Each trace matches the selected route.")
+    println("Slack: expressions, Free, tagless final, trees and Decisions4s agree on all 64 inputs.")

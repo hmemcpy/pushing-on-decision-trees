@@ -10,9 +10,9 @@ object Checks:
   enum Probe[A]:
     case Number extends Probe[Int]
 
-  given AnswerSpace[Probe] with
-    def values[A](q: Probe[A]): Vector[A] = q match
-      case Probe.Number => Vector(0, 1)
+  given (Probe ~> Finite) with
+    def apply[A](q: Probe[A]): Finite[A] = q match
+      case Probe.Number => Finite(Vector(0, 1))
 
   def answer(n: Int): Probe ~> Id = new (Probe ~> Id):
     def apply[A](q: Probe[A]): A = q match
@@ -107,8 +107,15 @@ object Checks:
   else if args.contains("--bonus") then Refactorings.check()
   else
     Checks.laws()
+    if args.contains("--tables") then
+      import decisions4s.markdown.MarkdownRenderer
+      println("### Slack (first match)\n")
+      println(MarkdownRenderer.render(Slack.ordered))
+      println("\n### Slack (five disjoint paths)\n")
+      println(MarkdownRenderer.render(Slack.table(Decisions.routes(Slack.program))))
+      println()
     FromSlack.check()
     Slack.check()
     Akinator.check()
-    Titanic.check("titanic-features.csv", checkFixture = true)
+    Titanic.check("titanic-features.csv", checkFixture = true, showTable = args.contains("--tables"))
     if args.contains("--deep") then Checks.deep(10000)

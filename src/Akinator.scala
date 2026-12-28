@@ -19,7 +19,7 @@ object Akinator:
     case Metal extends Attribute("Is your character associated with heavy metal?")
     case Scientist extends Attribute("Is your character a scientist?")
 
-  enum Answer:
+  enum Answer derives Finite:
     case Yes, No, Unknown
 
   enum Character:
@@ -32,9 +32,9 @@ object Akinator:
   import Character.*
   import Answer.*
 
-  given AnswerSpace[Question] with
-    def values[A](q: Question[A]): Vector[A] = q match
-      case Question.Observe(_) => Answer.values.toVector
+  given (Question ~> Finite) with
+    def apply[A](q: Question[A]): Finite[A] = q match
+      case Question.Observe(_) => summon[Finite[Answer]]
 
   case class Profile(character: Character, likelihoods: Map[Attribute, Double]):
     require(likelihoods.values.forall(p => p > 0 && p < 1))

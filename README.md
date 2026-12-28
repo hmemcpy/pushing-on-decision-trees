@@ -29,8 +29,6 @@ Here's the diagram in question. I found it, of all places, in an article called 
 
 [![Slack’s flowchart for deciding whether to notify a user about a message, including muted channels, thread subscriptions, Do Not Disturb and notification preferences](https://d34u8crftukxnk.cloudfront.net/slackpress/prod/sites/7/0_PV_09olld6K1l8jQ.png)](https://d34u8crftukxnk.cloudfront.net/slackpress/prod/sites/7/0_PV_09olld6K1l8jQ.png)
 
-Before somebody points this out - yes, I know, it's a graph! Follow the “Yes” arrow out of “DnD Override?” and you'll join up with the people who didn't have Do Not Disturb turned on in the first place. If I draw this as a tree, the common continuation will appear twice.
-
 Let's take just the top few questions. I've set my channel preferences to receive everything and, for the time being, I'll ignore threads. I have three yes/no questions and a number of possible outcomes.
 
 ```scala
@@ -696,7 +694,7 @@ val plain  = compose[Question, Outcome, Model](paths)
 val cached = compose[Question, Outcome, Cached](paths)
 ```
 
-The fifth path rebuilds three existing questions, adds a fourth and fills one leaf. The other subtrees are shared between versions of the policy. This is a different sort of sharing from the two arrows meeting in Slack's original diagram.
+The fifth path rebuilds three existing questions, adds a fourth and fills one leaf. The other subtrees are shared between versions of the policy.
 
 | Policy | Covered leaves | Holes | Uncovered contexts out of 32 | New annotations for the edit |
 |---|---:|---:|---:|---:|

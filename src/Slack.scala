@@ -1,11 +1,12 @@
 import decisions4s.{HKD, LiteralShow}
-import cats.{Id, ~>}
+import cats.{Id, Monoid, ~>}
+import cats.syntax.semigroup.*
 import cats.free.Cofree
-import higherkindness.droste.{Algebra, Coalgebra, Embed}
+import higherkindness.droste.{Algebra, Embed}
 import Decisions.*, Decisions.given
 import Schemes.*, Schemes.given
 
-/** Partial Slack notification policy assembled incrementally from typed paths. */
+/** Partial Slack notification policy unfolded from typed paths. */
 object Slack:
 
   // --- Domain model ---
@@ -26,51 +27,54 @@ object Slack:
   export schema.{Question as Fact, questions as q, reader, fields}
   given (Fact ~> Finite) = reader(HKD.gatherGivens[Facts, Finite])
 
-  // Author the complete policy directly as a first-match table.
-  lazy val ordered =
-    import decisions4s.{DecisionTable, HitPolicy, OutputValue, Rule, it}
-    import decisions4s.exprs.UnaryTest
-    import Tables.given
-    type Out[F[_]] = Tables.Result[Boolean, F]
-    val any = HKD[Facts].pure[UnaryTest]([A] => () => it.catchAll[A])
-    def rule(when: Facts[UnaryTest], send: Boolean) =
-      Rule[Facts, Out](when, Tables.Result[Boolean, OutputValue](send))
-    DecisionTable[Facts, Out, HitPolicy.First](List(
-      rule(any.copy(muted = it.isTrue), false),
-      rule(any.copy(dnd = it.isTrue, overrideDnD = it.isFalse), false),
-      rule(any.copy(preference = it.equalsTo(Preference.Everything)), true),
-      rule(any.copy(directMessage = it.isTrue), true),
-      rule(any.copy(mention = it.isTrue), true),
-      rule(any, false)
-    ), "Notify", HitPolicy.First)
-
   def decisionTable(rows: Vector[Path[Fact, Boolean]]) =
     import Tables.given
     Tables.single(schema, "Notify")(rows, HKD.gatherGivens[Facts, LiteralShow])
 
   // --- Policy paths ---
 
-  private def step[A](q: Fact[A], a: A): Step[Fact, A] = Step(q, a)
-  private val unmuted = Vector[Step[Fact, ?]](step(q.muted, false))
-  private val preference = unmuted :+ step(q.dnd, false)
-  private val mentionsOnly = preference :+ step(q.preference, Preference.Mentions)
+  type Prefix = Vector[Step[Fact, ?]]
+  type Rule = Path[Fact, Boolean]
 
-  val mutedPath = Path(Vector[Step[Fact, ?]](step(q.muted, true)), false)
-  val dndPath = Path(unmuted ++ Vector(step(q.dnd, true), step(q.overrideDnD, false)), false)
-  val everythingPath = Path(preference :+ step(q.preference, Preference.Everything), true)
-  val dmPath = Path(mentionsOnly :+ step(q.directMessage, true), true)
-  val mentionPath = Path(mentionsOnly ++ Vector(step(q.directMessage, false), step(q.mention, true)), true)
-  val paths: Vector[Path[Fact, Boolean]] = Vector(mutedPath, dndPath, everythingPath, dmPath, mentionPath)
+  val Root: Prefix = Monoid[Prefix].empty
+  val Send = true
+  val Suppress = false
 
-  val overridePath = Path(
-    unmuted ++ Vector(step(q.dnd, true), step(q.overrideDnD, true), step(q.preference, Preference.Everything)),
-    true
-  )
+  extension [A](question: Fact[A])
+    def apply(answer: A): Prefix = Vector(Step(question, answer))
 
-  // --- Coverage annotations and composed policies ---
+  extension (prefix: Prefix)
+    def ~(suffix: Prefix): Prefix = prefix |+| suffix
+    def ~(rule: Rule): Rule = rule.copy(steps = prefix ~ rule.steps)
+    def ~>(send: Boolean): Rule = Path(prefix, send)
+
+  private val unmuted = Root ~ q.muted(false)
+  private val inDnD = unmuted ~ q.dnd(true)
+  private val preference = unmuted ~ q.dnd(false)
+  private val mentionsOnly = preference ~ q.preference(Preference.Mentions)
+  private val sendEverything = q.preference(Preference.Everything) ~> Send
+
+  val mutedPath      = Root ~ q.muted(true) ~> Suppress
+  val dndPath        = inDnD ~ q.overrideDnD(false) ~> Suppress
+  val everythingPath = preference ~ sendEverything
+  val dmPath         = mentionsOnly ~ q.directMessage(true) ~> Send
+  val mentionPath    = mentionsOnly ~ q.directMessage(false) ~ q.mention(true) ~> Send
+  val paths: Vector[Rule] = Vector(mutedPath, dndPath, everythingPath, dmPath, mentionPath)
+
+  val overridePath = inDnD ~ q.overrideDnD(true) ~ sendEverything
+
+  lazy val policy = Policy.checked(paths).fold(e => sys.error(e.toString), identity)
+  lazy val leaves = traces(policy.tree)
+  private def coveredRules(rows: Vector[Path[Fact, Option[Boolean]]]): Vector[Rule] =
+    rows.collect { case Path(steps, Some(b)) => Path(steps, b) }
+  lazy val covered = coveredRules(leaves)
+  lazy val table = decisionTable(covered)
+
+  // --- Incremental edits and coverage annotations (bonus) ---
 
   type L[R] = Layer[Fact, Option[Boolean], R]
   type Model = PartialTree[Fact, Boolean]
+  lazy val partial: Model = tabulate(policy.tree)
 
   // Counts tree leaves; one missing leaf can represent multiple input contexts.
   case class Stats(questions: Int, covered: Int, missing: Int)
@@ -83,31 +87,33 @@ object Slack:
       Stats(1 + xs.map(_.questions).sum, xs.map(_.covered).sum, xs.map(_.missing).sum)
   }
 
-  lazy val partial = compose[Fact, Boolean, Model](paths).toOption.get
-
   type Annotated = Cofree[L, Stats]
   given statsEmbed: Embed[L, Annotated] = cachedEmbed(statistics)
   lazy val annotated = compose[Fact, Boolean, Annotated](paths).toOption.get
 
-  // Single-path unfold: None means we took a different branch, Some(Nil) means we matched.
-  type Cursor = Option[List[Step[Fact, ?]]]
-
-  def follow(path: Path[Fact, Boolean]): Coalgebra[L, Cursor] =
-    Coalgebra {
-      case None => Left(None)
-      case Some(Nil) => Left(Some(path.result))
-      case Some(head :: tail) =>
-        Right(choices(head.question)(a => Option.when(a == head.answer)(tail)))
-    }
-
   def check(): Unit =
-    // 1. Single-path ana, cata, and hylo.
-    val seed: Cursor = Some(dndPath.steps.toList)
-    val grow = follow(dndPath)
-    val one = ana[L, Cursor, Model](seed)(grow)
-    assert(pathsOf(one) == Vector(dndPath))
-    assert(cata(one)(statistics) == Stats(3, 1, 3))
-    assert(hylo(seed)(grow)(statistics) == Stats(3, 1, 3))
+    // Prefixes concatenate in question order. A finished rule keeps its outcome.
+    val a = q.muted(false)
+    val b = q.dnd(true)
+    val c = q.overrideDnD(false)
+    assert((Root ~ a) == a && (a ~ Root) == a)
+    assert(((a ~ b) ~ c) == (a ~ (b ~ c)))
+    assert((Root ~ dndPath) == dndPath)
+    val noOverride = c ~> Suppress
+    assert((inDnD ~ c ~> Suppress) == (inDnD ~ noOverride))
+    assert((preference ~ sendEverything) == (preference ~ q.preference(Preference.Everything) ~> Send))
+    assert(((a ~ b) ~ noOverride) == (a ~ (b ~ noOverride)))
+    assert(dndPath == Path(Vector[Step[Fact, ?]](
+      Step(q.muted, false), Step(q.dnd, true), Step(q.overrideDnD, false)
+    ), false))
+
+    // 1. Validate every supplied path before following any one of them.
+    assert(Policy.checked(paths :+ mutedPath.copy(result = true)) == Left(Error.ConflictingOutcome))
+    assert(Policy.checked(paths :+ (unmuted ~> Send)) == Left(Error.PathEndsAtBranch))
+    assert(Policy.checked(paths :+ (q.dnd(true) ~> Send)) == Left(Error.DifferentQuestions))
+    assert(Policy.checked(paths :+ (mentionsOnly ~ q.mention(true) ~> Send)) == Left(Error.DifferentQuestions))
+    assert(Policy.checked(paths :+ mutedPath).exists(p => pathsToLeaves(tabulate(p.tree)) == pathsToLeaves(partial)))
+    assert(Policy.checked(Vector(Root ~> Suppress)).exists(p => pathsToLeaves(tabulate(p.tree)).map(_.result) == Vector(Some(false))))
 
     // 2. Incremental insertion, structural sharing, and conflict checks.
     val original = annotated
@@ -127,7 +133,7 @@ object Slack:
     def child(t: Annotated, s: Step[Fact, ?]): Annotated =
       val b = t.tail.value.toOption.get
       b.edges.find((a, _) => Step(b.question, a) == s).get._2
-    def sibling(t: Annotated) = child(child(t, step(q.muted, false)), step(q.dnd, false))
+    def sibling(t: Annotated) = child(child(t, Step(q.muted, false)), Step(q.dnd, false))
     assert(sibling(after) eq sibling(original))
 
     val again = insert(after, additional).toOption.get
@@ -144,19 +150,15 @@ object Slack:
     assert(annotate[L, Model, Stats](updated)(statistics).head == after.head)
 
     // 3. Order independence and domain validation errors.
-    val allPaths = pathsToLeaves(partial)
-    val expectedPaths = pathsOf(partial)
-    assert(expectedPaths.toSet == paths.toSet)
-    for ps <- paths.permutations do
-      val policy = compose[Fact, Boolean, Model](ps).toOption.get
-      assert(pathsOf(policy) == expectedPaths)
-      val cached = compose[Fact, Boolean, Annotated](ps).toOption.get
-      assert(cached.head == original.head)
+    val allPaths = leaves
+    assert(allPaths == pathsToLeaves(partial))
+    assert(covered == pathsOf(partial) && covered.toSet == paths.toSet)
+    assert(allPaths.size == 7 && allPaths.count(_.result.isEmpty) == 2)
 
     assert(insert(partial, mutedPath.copy(result = true)) == Left(Error.ConflictingOutcome))
-    assert(insert(partial, Path(unmuted, true)) == Left(Error.PathEndsAtBranch))
-    assert(insert(partial, Path(Vector[Step[Fact, ?]](step(q.dnd, true)), true)) == Left(Error.DifferentQuestions))
-    assert(insert(partial, mutedPath.copy(steps = mutedPath.steps :+ step(q.dnd, true))) == Left(Error.PathPastLeaf))
+    assert(insert(partial, unmuted ~> Send) == Left(Error.PathEndsAtBranch))
+    assert(insert(partial, q.dnd(true) ~> Send) == Left(Error.DifferentQuestions))
+    assert(insert(partial, q.muted(true) ~ q.dnd(true) ~> Suppress) == Left(Error.PathPastLeaf))
     assert(Branch.checked(q.muted, Vector(true -> 1, true -> 2)) == Left(Error.DuplicateAnswer))
     assert(Branch.checked(q.muted, Vector(true -> 1)) == Left(Error.MissingAnswer))
 
@@ -169,24 +171,27 @@ object Slack:
             a.edges.zip(b.edges).forall { case ((_, l), (_, r)) => equivalent(l, r) }
         case _ => false)
 
-    for n <- 0 to paths.size; subset <- paths.combinations(n); order <- subset.permutations do
-      val expected = annotate[L, Model, Stats](compose[Fact, Boolean, Model](subset).toOption.get)(statistics)
-      val cached = compose[Fact, Boolean, Annotated](order).toOption.get
-      assert(equivalent(cached, expected))
+    var orders = 0
+    for n <- 0 to paths.size; subset <- paths.combinations(n) do
+      val reference = compose[Fact, Boolean, Model](subset).toOption.get
+      val expected = annotate[L, Model, Stats](reference)(statistics)
+      val leaves = pathsToLeaves(reference)
+      for order <- subset.permutations do
+        val batch = Policy.checked(order).toOption.get
+        assert(traces(batch.tree) == leaves)
+        val cached = compose[Fact, Boolean, Annotated](order).toOption.get
+        assert(equivalent(cached, expected))
+        orders += 1
+    assert(orders == 326)
 
-    // 5. Exhaustive check across all 64 fact combinations against an independent spec.
-    def decide(c: Facts[Id], withOverride: Boolean): Option[Boolean] =
-      if c.muted then Some(false)
-      else if c.dnd && !c.overrideDnD then Some(false)
-      else if c.dnd && !withOverride then None
-      else if c.preference == Preference.Everything then Some(true)
-      else if !c.dnd && (c.directMessage || c.mention) then Some(true)
-      else None
-
-    val partialTable = decisionTable(paths)
-    val extendedTable = decisionTable(pathsOf(updated))
+    // 5. Compare against direct path matching, independently of the tree builder.
+    val extended = Policy.checked(paths :+ additional).toOption.get
+    assert(traces(extended.tree) == pathsToLeaves(updated))
+    val partialTable = table
+    val extendedTable = decisionTable(coveredRules(traces(extended.tree)))
     val overlapping = decisionTable(paths :+ mutedPath)
     val repeated = mutedPath.copy(steps = mutedPath.steps ++ mutedPath.steps)
+    assert(Policy.checked(Vector(repeated)) == Left(Error.RepeatedQuestion))
     assert(scala.util.Try(decisionTable(Vector(repeated))).failed.get.isInstanceOf[IllegalArgumentException])
     var snapshots = 0
     var missing = 0
@@ -200,31 +205,44 @@ object Slack:
       mention <- List(false, true)
     do
       val facts = Facts[Id](pref, muted, dnd, overrideDnD, directMessage, mention)
-      val alg = select[Fact, Option[Boolean]](reader(facts))
-      val expectedOne = Option.when(!muted && dnd && !overrideDnD)(false)
-      assert(cata(one)(alg) == expectedOne && hylo(seed)(grow)(alg) == expectedOne)
-
+      val ask = reader(facts)
+      assert(fields(ask) == facts)
       def agrees[X](s: Step[Fact, X]): Boolean = s.question.extract(facts) == s.answer
-      val expected = paths.find(_.steps.forall(agrees(_)))
-      val result = run(partial)(reader(facts))
-      assert(result == Right(expected.map(_.result)))
-      assert(result == Right(decide(facts, false)))
-      assert(partialTable.evaluateSingle(facts).output.map(_.map(_.decision)) == Right(decide(facts, false)))
+      def matching(rows: Vector[Rule]): Option[Boolean] =
+        val hits = rows.filter(_.steps.forall(agrees(_)))
+        assert(hits.size <= 1)
+        hits.headOption.map(_.result)
+      val expected = matching(paths)
+      val result = run(partial)(ask)
+      assert(result == Right(expected))
+      assert(policy.tree.foldMap(ask) == expected)
+      assert(partialTable.evaluateSingle(facts).output.map(_.map(_.decision)) == Right(expected))
       assert(overlapping.evaluateSingle(facts).output.isLeft == muted)
-      assert(evaluate[Fact, Id, Annotated, Option[Boolean]](original)(reader(facts)) == result)
+      assert(evaluate[Fact, Id, Annotated, Option[Boolean]](original)(ask) == result)
 
-      val revised = run(updated)(reader(facts))
-      assert(revised == Right(decide(facts, true)))
-      assert(extendedTable.evaluateSingle(facts).output.map(_.map(_.decision)) == Right(decide(facts, true)))
-      if result == Right(None) then missing += 1
-      if revised == Right(None) then stillMissing += 1
+      val revised = run(updated)(ask)
+      val wanted = matching(paths :+ additional)
+      assert(revised == Right(wanted) && extended.decide(ask) == wanted)
+      assert(extendedTable.evaluateSingle(facts).output.map(_.map(_.decision)) == Right(wanted))
+      if expected.isEmpty then missing += 1
+      if wanted.isEmpty then stillMissing += 1
 
-      val (taken, traced) = run(partial)(explain(reader(facts))).run
-      assert(traced == result)
-      assert(allPaths.filter(_.steps.forall(agrees(_))) == Vector(Path(taken, expected.map(_.result))))
-      assert(evaluate[Fact, Id, Annotated, Option[Boolean]](after)(reader(facts)) == revised)
+      val (taken, traced) = policy.tree.foldMap(explain(ask)).run
+      assert(traced == expected)
+      assert(traced.map(b => Path(taken, b)) == paths.find(_.steps.forall(agrees(_))))
+      assert(run(partial)(explain(ask)).run == (taken, result))
+      assert(allPaths.filter(_.steps.forall(agrees(_))) == Vector(Path(taken, expected)))
+      for interpret <- List(policy.fold, policy.decide) do
+        val log = Vector.newBuilder[Step[Fact, ?]]
+        val counted = new (Fact ~> Id):
+          def apply[X](question: Fact[X]): X =
+            val value = ask(question)
+            log += Step(question, value)
+            value
+        assert(interpret(counted) == expected && log.result() == taken)
+      assert(evaluate[Fact, Id, Annotated, Option[Boolean]](after)(ask) == revised)
       snapshots += 1
 
     assert((snapshots, missing, stillMissing) == (64, 10, 6))
     println(s"Slack: $snapshots contexts, $missing -> $stillMissing uncovered, ${original.head.missing} -> ${after.head.missing} holes.")
-    println("  326 subset/order combinations, 5 new annotations, duplicate root and unchanged sibling shared.")
+    println(s"  $orders subset/order combinations. Five new annotations. Duplicate insertion reuses the root.")

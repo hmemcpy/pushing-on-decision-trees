@@ -1,5 +1,5 @@
-import cats.{Applicative, Eval, Foldable, Id, Monad, Traverse, ~>}
-import cats.data.Writer
+import cats.{Applicative, Eval, Foldable, Functor, Id, Monad, Traverse, ~>}
+import cats.data.WriterT
 import cats.free.Free
 import cats.syntax.all.*
 import higherkindness.droste.{Algebra, Coalgebra, Embed, Project}
@@ -13,20 +13,25 @@ object Decisions:
   final case class Step[Q[_], X](question: Q[X], answer: X)
   final case class Path[Q[_], A](steps: Vector[Step[Q, ?]], result: A)
 
-  type Trace[Q[_]] = [A] =>> Writer[Vector[Step[Q, ?]], A]
+  type Trace[Q[_], F[_]] = [A] =>> WriterT[F, Vector[Step[Q, ?]], A]
 
-  /** Wrap a pure interpreter to log every question and answer in order. */
-  def explain[Q[_]](ask: Q ~> Id): Q ~> Trace[Q] =
-    new (Q ~> Trace[Q]):
-      def apply[A](q: Q[A]): Trace[Q][A] =
-        val answer = ask(q)
-        Writer(Vector[Step[Q, ?]](Step(q, answer)), answer)
+  /** With Id this is Writer. With Vector we get one log per possible outcome. */
+  def explain[Q[_], F[_]: Functor](ask: Q ~> F): Q ~> Trace[Q, F] =
+    new (Q ~> Trace[Q, F]):
+      def apply[A](q: Q[A]): Trace[Q, F][A] =
+        WriterT(ask(q).map(answer => (Vector[Step[Q, ?]](Step(q, answer)), answer)))
+
+  /** Requires an exhaustive, duplicate-free domain for each reachable question. */
+  def traces[Q[_], A](tree: Free[Q, A])(using domain: Q ~> Finite): Vector[Path[Q, A]] =
+    val answers = new (Q ~> Vector):
+      def apply[X](q: Q[X]): Vector[X] = domain(q).values
+    tree.foldMap(explain(answers)).run.map((steps, result) => Path(steps, result))
 
   // --- Finite answer spaces and validated branches ---
 
   enum Error:
     case EmptyDomain, DuplicateAnswer, OutsideDomain, MissingAnswer
-    case DifferentQuestions, PathEndsAtBranch, PathPastLeaf, ConflictingOutcome
+    case DifferentQuestions, PathEndsAtBranch, PathPastLeaf, ConflictingOutcome, RepeatedQuestion
 
   /** A single question node with an explicit edge for every answer in its finite domain.
     * Existential X keeps the question paired with its edge labels; construction goes

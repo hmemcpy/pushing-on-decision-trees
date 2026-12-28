@@ -2,11 +2,37 @@
 
 [Back to the main example](../README.md) · [Scala source](BonusSchemes.scala) · [Haskell port](../haskell/README.md)
 
-Wait - why did we invent `Edit` in the main walkthrough? Isn't there already a recursion scheme for reusing untouched subtrees?
+## One more rule
 
-As it turns out, there are several. The real question isn't whether you *can* reuse a subtree, it's *when* you find out you can. Let's try three classic schemes on the exact same Titanic pruning pass and see where each one shines (and where it hits a wall). Then we'll circle back to Slack for one more problem that needs two folds working together.
+Take the five notification paths from the walkthrough. Suppose I want to add a sixth. I can run `Policy.checked` again, but I've already got the old tree, complete with a count of the holes under each question. Why should adding a rule under Do Not Disturb affect the other half of the tree?
 
-Run `scala-cli run . -- --bonus` from the repository root. All four schemes in [BonusSchemes.scala](BonusSchemes.scala) are built out of the exact same `cata` and `hylo` we already have.
+The `WriterT` interpreter gave us every path. To reuse an actual subtree I need to get my hands on its children. This time I'll interpret a question into a little tree with one labelled edge per possible answer. Each leaf holds its answer. As usual, `flatMap` replaces those leaves with the rest of the program.
+
+```scala
+type Model = PartialTree[Fact, Boolean]
+val partial: Model = tabulate(policy.tree)
+assert(pathsToLeaves(partial) == traces(policy.tree))
+```
+
+[`tabulate`](../src/Decisions.scala) uses `Free[Branch, A]` with the question type fixed. Each `Branch` holds the question and its finite vector of labelled children. A layer is either a leaf or one of these branches. [Slack](../src/Slack.scala) folds this layer into `Stats(questions, covered, missing)`. Keeping the result of that fold at *every* node gives us a `Cofree[L, Stats]`. Its head is the summary and its tail contains the annotated children. We can even assemble it one rule at a time.
+
+```scala
+type L[R] = Layer[Fact, Option[Boolean], R]
+type Annotated = Cofree[L, Stats]
+given statsEmbed: Embed[L, Annotated] = cachedEmbed(statistics)
+
+val original = compose[Fact, Boolean, Annotated](paths).toOption.get
+val after = insert(original, overridePath).toOption.get
+// Stats(6, 5, 2) becomes Stats(7, 6, 2)
+```
+
+[insert](../src/Decisions.scala) marks just the edge matching the next step of the path. [Edit](../src/Schemes.scala) lets a `hyloM` carry that work down and report changes on the way back up. The embedding recomputes five annotations, including the new leaves. The DnD-off subtree is still the very same object. Insert the rule again and we get the original root back.
+
+## Can an existing recursion scheme do that?
+
+Let's try a slightly different edit. [The classifier](../src/Titanic.scala) grows a tree from labelled passengers, then replaces some of its branches with predictions. Each node caches the cost of pruning and the smallest threshold (`minAlpha`) at which anything below it will change. If the threshold we're testing is lower, we can keep that whole subtree.
+
+Run `scala-cli run . -- --bonus` from the repository root. The four schemes in [BonusSchemes.scala](BonusSchemes.scala) use the [finite-tree versions of `cata` and `hylo`](../src/Schemes.scala). These traverse every edge with `Eval` for stack safety.
 
 ## If we need the old child, why not just keep it?
 
@@ -111,3 +137,26 @@ So far, given a question, somebody has always been kind enough to supply the ans
 * Hinze, Wu and Gibbons, [Unifying Structured Recursion Schemes](https://www.cs.ox.ac.uk/publications/publication8034-abstract.html) and [Conjugate Hylomorphisms](https://www.cs.ox.ac.uk/people/nicolas.wu/papers/Hylomorphisms.pdf).
 * Edward Kmett, [Elgot (Co)Algebras](https://ekmett.github.io/reader/2008/elgot-coalgebras/index.html).
 * Visser and Löh, [Generic Storage in Haskell, §4.5](https://www.andres-loeh.de/GenericStorage/wgp10-genstorage.pdf#page=7), for sharing annotated subtrees.
+
+## Running the other examples
+
+```sh
+scala-cli run . -- --bonus          # guessing game checks, classifier, edits and Sudoku
+scala-cli run . -- --bonus --tables # also print the classifier's decision table
+scala-cli run . -- --play           # play the guessing game with y, n or ?
+```
+
+[The guessing game](../src/Akinator.scala) chooses a question using [information gain](../src/Information.scala). The [map colouring and Sudoku walkthrough](Sudoku.md) explores what happens when we can try several answers.
+
+I used a [seven-column extract](../titanic-features.csv) of [Zainab's data](https://github.com/zainab-ali/titanic/blob/master/src/main/resources/original.csv) (her [README](https://github.com/zainab-ali/titanic#the-dataset) credits Vanderbilt). The extract drops names and post-event columns, combines family counts, and records whether a cabin was listed. See the [upstream project license](../TITANIC-LICENSE.txt). The dataset is fixed at 785 training, 262 validation, and 262 test rows. Out of ten pruned candidates, we picked the one with the highest validation accuracy, breaking ties in favor of fewer leaves.
+
+| Model | Leaves | Validation | Test |
+|---|---:|---:|---:|
+| Greedy | 89 | 200/262 | 206/262 |
+| Selected | 10 | 200/262 | 208/262 |
+
+Two extra correct predictions don't sound like much on paper. Under the hood, though, the two trees actually disagreed on 20 passengers - pruning fixed 11 mistakes and introduced nine. Even on the validation tie alone, I'd take the 10-leaf tree over the 89-leaf one.
+
+Keep in mind this is a single split with some real modeling choices baked in. The parser maps 263 missing ages to `Adult` and two missing ports to `Southampton`. Twelve leaves end up with zero training rows, inheriting their parent's majority label while still counting toward the size penalty. And greedy splitting always misses feature interactions where neither feature looks useful on its own.
+
+The ten paths of the selected classifier become the ten rows printed by `--bonus --tables`. The export agrees with the tree on all 324 possible passenger profiles.

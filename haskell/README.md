@@ -21,7 +21,7 @@ Start in [Decisions.hs](src/Decisions.hs). Just like in Scala, a question `q x` 
 
 Our plain tree is `Free (Branch q) a`, and its single-layer view is `FreeF (Branch q) a`. Here's one place where Haskell pushes back a little: `recursion-schemes` uses the `Base` type family to attach a single base functor to each type, and for `Cofree` that base includes the annotation itself. Since we want the *same* logical layer `Layer q a` for both plain `Free` and annotated `Cofree` trees, we bundle projection and embedding explicitly into a small `Store` record. A `cached` store computes each parent annotation from its children's heads (just make sure to pass the same store into every edit).
 
-To mirror the Scala walkthrough's new pieces without pulling in extra dependencies:
+This version keeps the earlier expression and tagless-final experiments alongside the path-based Slack example.
 
 * [Expressions.hs](src/Expressions.hs) implements Rúnar's `Expr v = Free BoolAlg v` with variable substitution via `>>=`, short-circuiting monadic Boolean operators (`notM`, `&&.`, `||.`), and `interpretExpr` into any monad (`Identity`, `Trace`, or `Tree` via `branch`).
 * [Tables.hs](src/Tables.hs) provides a lightweight pure-Haskell counterpart to Decisions4s: `UnaryTest a` (`Any` or `Is a`), `evaluateFirst` and `evaluateSingle` hit policies, `lookupAnswer` (using `TestEquality` to extract typed column values and reject repeated questions), and `renderMarkdown`.

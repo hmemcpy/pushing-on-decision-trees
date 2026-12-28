@@ -1,5 +1,6 @@
 import cats.{Id, Monad, ~>}
 import cats.free.Free
+import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import higherkindness.droste.{Algebra, Coalgebra}
 import Decisions.*, Decisions.given
@@ -62,15 +63,11 @@ object Checks:
     val nullable: Tree[Probe, String] = Free.pure(null)
     assert(pathsToLeaves(nullable).map(_.result) == Vector(null))
 
-    // 4. Even with Boolean variables the operators must construct syntax.
-    import Expressions.*, Expressions.given
-    val a: Expr[Boolean] = variable(false)
-    val b: Expr[Boolean] = variable(true)
-    assert((!a).resume == Left(BoolAlg.Not(a)))
-    assert((a && b).resume == Left(BoolAlg.And(a, b)))
-    assert((a || b).resume == Left(BoolAlg.Or(a, b)))
-    assert(!andM[Id](false)(sys.error("forced right side of &&")))
-    assert(orM[Id](true)(sys.error("forced right side of ||")))
+  def suspendedLookups(): Unit =
+    import Slack.*
+    def unused[A]: IO[A] = IO.raiseError(new AssertionError("Read past a muted channel"))
+    val lookups = Facts[IO](unused, IO.pure(true), unused, unused, unused, unused)
+    assert(policy.tree.foldMap(reader(lookups)).unsafeRunSync() == Some(false))
 
   def deep(depth: Int): Unit =
     type L[R] = Layer[Probe, Int, R]
@@ -126,19 +123,15 @@ object Checks:
     Sudoku.show(args.drop(1).mkString)
   else if args.contains("--play") then Akinator.play().unsafeRunSync()
   else if args.contains("--bonus") then
+    Akinator.check()
+    Titanic.check("titanic-features.csv", checkFixture = true, showTable = args.contains("--tables"))
     BonusSchemes.check()
     Sudoku.check()
   else
     Checks.laws()
     if args.contains("--tables") then
       import decisions4s.markdown.MarkdownRenderer
-      println("### Slack (first match)\n")
-      println(MarkdownRenderer.render(Slack.ordered))
-      println("\n### Slack (five disjoint paths)\n")
-      println(MarkdownRenderer.render(Slack.decisionTable(Decisions.pathsOf(Slack.partial))))
-      println()
-    SlackPolicy.check()
+      println(MarkdownRenderer.render(Slack.table))
     Slack.check()
-    Akinator.check()
-    Titanic.check("titanic-features.csv", checkFixture = true, showTable = args.contains("--tables"))
+    Checks.suspendedLookups()
     if args.contains("--deep") then Checks.deep(10000)

@@ -88,10 +88,10 @@ object Slack:
         Right(choices(head.question)(a => Option.when(a == head.answer)(tail)))
     }
 
-  def decideWith(ctx: Context): Algebra[L, Option[Outcome]] = Algebra {
+  def decideWith(ask: Question ~> Id): Algebra[L, Option[Outcome]] = Algebra {
     case Left(result) => result
     case Right(b) =>
-      val answer = ctx.answer(b.question)
+      val answer = ask(b.question)
       b.edges.find(_._1 == answer).get._2 // closed enums, exhaustive edges
   }
 
@@ -173,7 +173,7 @@ object Slack:
       mention <- List(false, true)
     do
       val ctx = Context(pref, muted, dnd, overrideDnD, mention)
-      val alg = decideWith(ctx)
+      val alg = decideWith(reader(ctx))
       val expectedOne = Option.when(!muted && dnd && !overrideDnD)(SuppressDnD)
       assert(cata(one)(alg) == expectedOne && hylo(seed)(grow)(alg) == expectedOne)
       def agrees[X](s: Step[Question, X]): Boolean = ctx.answer(s.question) == s.answer

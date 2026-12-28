@@ -81,7 +81,20 @@ def decide(tree: SlackTree, ctx: Context): Outcome = tree match
 
 If I'm in DnD and you override it, I get the message. If I've muted the channel, you can override DnD to your heart's content.
 
-If you've seen Rúnar Bjarnason's excellent talk [*The Interpreter Pattern Revisited*](https://www.youtube.com/watch?v=hmX2s3pe_qk), this might look suspiciously familiar! I've just implemented the Interpreter pattern from the GoF book. `SlackTree` is a little language for describing notification policies. `Done` is a terminal expression, `Ask` is a nonterminal expression, and `decide` interprets the expression given a `Context`.
+If you've seen Rúnar Bjarnason's excellent talk [*The Interpreter Pattern Revisited*](https://www.youtube.com/watch?v=hmX2s3pe_qk), the `Context` argument might look suspiciously familiar! `decide` is essentially the `interpret(Context)` method from the GoF book.
+
+But what do I actually do with `ctx` in this function? The only thing I need from it is a way to answer a question. In his talk, Rúnar gets rid of the context as a special construct by supplying the functions needed to interpret an expression. When he gets to Boolean expressions with variables, the interpreter takes a function for looking up a variable's value. I can do the same thing here.
+
+```scala
+def decide(tree: SlackTree)(ask: Question => Boolean): Outcome = tree match
+  case Done(result) => result
+  case Ask(q, yes, no) => decide(if ask(q) then yes else no)(ask)
+
+val ctx = Context(muted = false, dnd = true, overrideDnD = false)
+val result = decide(notifications)(ctx.answer)
+```
+
+`decide` no longer needs to know anything about a `Context`. In fact, I could call it with `_ => true` or a lookup in a map of questions to answers. The context is just one way of supplying that function.
 
 There's a recursive data type and a recursive function operating on it. I can see where the fold might come from. I've cheated somewhat with the unfold, having written out the entire tree by hand.
 
@@ -111,7 +124,9 @@ enum Question[A]:
   case Mention     extends Question[Boolean]
 ```
 
-My context now needs to be able to answer both sorts of questions. Notice how the return type of `answer` changes with the question.
+The function I pass to `decide` now needs to be able to answer both sorts of questions. What I used to get from a `Question => Boolean` I now need to get from a function that works for any `X`, from `Question[X]` to `X`. That's Cats' `FunctionK`, written `Question ~> Id`.
+
+If I still want to obtain the answers from a context, I can change `answer` to have the corresponding signature.
 
 ```scala
 case class Context(muted: Boolean = false, dnd: Boolean = false,
@@ -124,6 +139,10 @@ case class Context(muted: Boolean = false, dnd: Boolean = false,
     case DnDOverride => overrideDnD
     case Channel     => preference
     case Mention     => mention
+
+def reader(ctx: Context): Question ~> Id =
+  new (Question ~> Id):
+    def apply[X](q: Question[X]): X = ctx.answer(q)
 ```
 
 And what do I do about `yes` and `no`? Instead of naming the children, I could replace them with a function. Give me the answer to the question and I'll give you the rest of the tree. The type of the answer, `X`, is local to `Ask`.
@@ -133,9 +152,9 @@ enum Decision[A]:
   case Done(result: A)
   case Ask[A, X](q: Question[X], next: X => Decision[A]) extends Decision[A]
 
-def decide[A](tree: Decision[A], ctx: Context): A = tree match
+def decide[A](tree: Decision[A])(ask: Question ~> Id): A = tree match
   case Decision.Done(result) => result
-  case Decision.Ask(q, next) => decide(next(ctx.answer(q)), ctx)
+  case Decision.Ask(q, next) => decide(next(ask(q)))(ask)
 ```
 
 That works nicely for `decide`. Now suppose I'd like to *count* the questions. How do I get at all the children of a function?
@@ -247,10 +266,10 @@ def build(s: Stage): DecisionTree[Question, Outcome] =
 Now let's look at `decide` again. Suppose somebody's been kind enough to do the recursive calls for me. What's left?
 
 ```scala
-def select(ctx: Context): Algebra[L, Outcome] = Algebra {
+def select(ask: Question ~> Id): Algebra[L, Outcome] = Algebra {
   case Left(result) => result
   case Right(b) =>
-    val answer = ctx.answer(b.question)
+    val answer = ask(b.question)
     b.edges.find(_._1 == answer).get._2
 }
 ```
@@ -275,7 +294,7 @@ def collapse[A](tree: DecisionTree[Question, Outcome])(alg: Algebra[L, A]): A =
     case DecisionTree.Ask(b)  => alg(Right(b.map(child => collapse(child)(alg))))
 ```
 
-There's another familiar idea from Rúnar's talk here. The interpretation is now a choice of algebra. The tree itself doesn't have to know whether I want a notification decision or the number of questions.
+There's the other half of Rúnar's trick. We got rid of the interpreter's dependency on `Context` by passing in the function answering questions. Now we've extracted the recursion from the interpreter, too. The interpretation is a choice of algebra: `select(ask)` for a notification decision, `count` for the number of questions.
 
 Read `build` and `collapse` side by side. In one direction I have a function of type `Stage => L[Stage]` and I supply the constructors. In the other I pattern match on those very same constructors and supply a function of type `L[A] => A`.
 
@@ -324,12 +343,12 @@ given Embed[L, Model] with
 With them in scope, here's the experiment I wanted to do in the first place.
 
 ```scala
-val ctx = Context(dnd = true)
+val ask = reader(Context(dnd = true))
 val tree = ana[L, Stage, Model](Start)(next)
-val result = cata(tree)(select(ctx))           // SuppressDnD
+val result = cata(tree)(select(ask))           // SuppressDnD
 val questions = cata(tree)(count)             // 3
 
-assert(hylo(Start)(next)(select(ctx)) == result)
+assert(hylo(Start)(next)(select(ask)) == result)
 assert(hylo(Start)(next)(count) == questions)
 ```
 
@@ -342,7 +361,7 @@ def fused[F[_]: Functor, S, A](s: S)(grow: S => F[S])(join: F[A] => A): A =
 
 So, yes. It works. The checks compare the original recursive function, the two passes and the fused version on all eight combinations of settings. The actual implementation uses `Eval` for stack safety.
 
-There's a catch. Suppose I've muted the channel. How many questions does the original `decide` ask? One. How many times does the fused version call `ctx.answer`?
+There's a catch. Suppose I've muted the channel. How many questions does the original `decide` ask? One. How many times does the fused version call `ask`?
 
 Three.
 
@@ -443,7 +462,7 @@ val next = Coalgebra[L, Game] { game =>
 
 Compare this with the Slack coalgebra. Where `choices(Muted)` had two possible `Stage`s, `choices(Question.Observe(attr))` has three possible `Game`s. One tree ends in notification outcomes, the other in guesses. The business of building and consuming the tree hasn't changed.
 
-Which was not at all what I set out to do! There's one rather important difference between the two examples, though. My son's the one supplying the answer. The pure `ctx.answer` becomes a console interpreter of type `Question ~> IO`. I can use the `ask` I already wrote.
+Which was not at all what I set out to do! There's one rather important difference between the two examples, though. My son's the one supplying the answer. Remember that we abstracted away the context entirely in Slack and passed a `Question ~> Id`. Here I need a `Question ~> IO` instead. I can use the `ask` I already wrote.
 
 ```scala
 val console = new (Question ~> IO):
@@ -547,12 +566,8 @@ Two qualifications. Finite answers don't guarantee a finite game. Removing a que
 Remember my muted channel? We can now run the tree from the first example by following one edge at a time.
 
 ```scala
-def reader(ctx: Slack.Context): Slack.Question ~> Id =
-  new (Slack.Question ~> Id):
-    def apply[X](q: Slack.Question[X]): X = ctx.answer(q)
-
 val muted = Slack.Context(muted = true)
-val answer = run(tree)(reader(muted))  // Right(SuppressMuted)
+val answer = run(tree)(Slack.reader(muted))  // Right(SuppressMuted)
 ```
 
 And `run` takes the tree and an `ask: Q ~> F` for any `Monad[F]`. Its evaluator asks for one layer with `Project`, obtains the answer and uses `tailRecM` to continue with the selected child. One question. Finally!

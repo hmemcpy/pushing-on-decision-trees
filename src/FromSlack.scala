@@ -1,3 +1,4 @@
+import cats.{Id, ~>}
 import higherkindness.droste.{Algebra, Coalgebra}
 import Decisions.*, Decisions.given
 import Schemes.*
@@ -7,7 +8,7 @@ import Slack.Outcome.*
 import Slack.Question.*
 
 /** The opening exercise assumes "Everything" and leaves out thread subscriptions.
-  * The policy supplies the questions. A particular Context supplies the answers.
+  * The policy supplies the questions. The caller supplies the way to answer them.
   */
 object FromSlack:
   enum SlackTree:
@@ -22,9 +23,9 @@ object FromSlack:
         Ask(DnDOverride, Done(SendEverything), Done(SuppressDnD)),
         Done(SendEverything)))
 
-  def decide(tree: SlackTree, ctx: Context): Outcome = tree match
+  def decide(tree: SlackTree)(ask: Question[Boolean] => Boolean): Outcome = tree match
     case Done(result) => result
-    case Ask(q, yes, no) => decide(if ctx.answer(q) then yes else no, ctx)
+    case Ask(q, yes, no) => decide(if ask(q) then yes else no)(ask)
 
   // The configuration names destinations. Several answers can lead to the same one.
   enum Stage:
@@ -43,10 +44,10 @@ object FromSlack:
     case Finish(result) => Left(result)
   }
 
-  def select(ctx: Context): Algebra[L, Outcome] = Algebra {
+  def select(ask: Question ~> Id): Algebra[L, Outcome] = Algebra {
     case Left(result) => result
     case Right(b) =>
-      val answer = ctx.answer(b.question)
+      val answer = ask(b.question)
       b.edges.find(_._1 == answer).get._2
   }
 
@@ -58,6 +59,8 @@ object FromSlack:
   def check(): Unit =
     val tree = ana[L, Stage, Model](Start)(next)
     assert(cata(tree)(count) == 3 && hylo(Start)(next)(count) == 3)
+    assert(decide(notifications)(_ => true) == SuppressMuted)
+    assert(decide(notifications)(_ => false) == SendEverything)
     for
       muted <- List(false, true)
       dnd <- List(false, true)
@@ -68,8 +71,8 @@ object FromSlack:
         if muted then SuppressMuted
         else if dnd && !overrideDnD then SuppressDnD
         else SendEverything
-      val alg = select(ctx)
-      assert(decide(notifications, ctx) == expected)
+      val alg = select(Slack.reader(ctx))
+      assert(decide(notifications)(ctx.answer) == expected)
       assert(cata(tree)(alg) == expected)
       assert(hylo(Start)(next)(alg) == expected)
       assert(run(tree)(Slack.reader(ctx)) == Right(expected))

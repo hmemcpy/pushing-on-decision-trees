@@ -10,21 +10,14 @@ object Slack:
 
   enum Preference:
     case Everything, Mentions
-  enum Outcome:
-    case SendEverything, SendMention, SuppressMuted, SuppressDnD, SuppressNoMention
-
-  enum Fact[A](val values: Vector[A]):
-    case Muted extends Fact[Boolean](Vector(true, false))
-    case InDnD extends Fact[Boolean](Vector(true, false))
-    case DnDOverride extends Fact[Boolean](Vector(true, false))
-    case Channel extends Fact[Preference](Preference.values.toVector)
-    case Mention extends Fact[Boolean](Vector(true, false))
+  enum Fact[A]:
+    case Muted extends Fact[Boolean]
+    case InDnD extends Fact[Boolean]
+    case DnDOverride extends Fact[Boolean]
+    case Channel extends Fact[Preference]
+    case Mention extends Fact[Boolean]
 
   import Fact.*
-  import Outcome.*
-
-  given AnswerSpace[Fact] with
-    def values[A](q: Fact[A]): Vector[A] = q.values
 
   case class Facts(
       preference: Preference = Preference.Everything,
@@ -44,18 +37,26 @@ object Slack:
     new (Fact ~> Id):
       def apply[A](q: Fact[A]): A = facts.answer(q)
 
+  given AnswerSpace[Fact] with
+    def values[A](q: Fact[A]): Vector[A] = q match
+      case Muted       => Vector(true, false)
+      case InDnD       => Vector(true, false)
+      case DnDOverride => Vector(true, false)
+      case Channel     => Preference.values.toVector
+      case Mention     => Vector(true, false)
+
   private def step[A](q: Fact[A], a: A): Step[Fact, A] = Step(q, a)
   private val unmuted = Vector[Step[Fact, ?]](step(Muted, false))
   private val preference = unmuted :+ step(InDnD, false)
 
-  val mutedPath = Path(Vector[Step[Fact, ?]](step(Muted, true)), SuppressMuted)
-  val dndPath = Path(unmuted ++ Vector(step(InDnD, true), step(DnDOverride, false)), SuppressDnD)
-  val everythingPath = Path(preference :+ step(Channel, Preference.Everything), SendEverything)
-  val mentionPath = Path(preference ++ Vector(step(Channel, Preference.Mentions), step(Mention, true)), SendMention)
-  val paths: Vector[Path[Fact, Outcome]] = Vector(mutedPath, dndPath, everythingPath, mentionPath)
+  val mutedPath = Path(Vector[Step[Fact, ?]](step(Muted, true)), false)
+  val dndPath = Path(unmuted ++ Vector(step(InDnD, true), step(DnDOverride, false)), false)
+  val everythingPath = Path(preference :+ step(Channel, Preference.Everything), true)
+  val mentionPath = Path(preference ++ Vector(step(Channel, Preference.Mentions), step(Mention, true)), true)
+  val paths: Vector[Path[Fact, Boolean]] = Vector(mutedPath, dndPath, everythingPath, mentionPath)
 
-  type L[R] = View[Fact, Option[Outcome], R]
-  type Model = Policy[Fact, Outcome]
+  type L[R] = View[Fact, Option[Boolean], R]
+  type Model = Policy[Fact, Boolean]
   // These count leaves. A single missing leaf can stand for many contexts.
   case class Stats(questions: Int, covered: Int, missing: Int)
   val statistics = Algebra[L, Stats] {
@@ -65,17 +66,17 @@ object Slack:
       val xs = b.edges.map(_._2)
       Stats(1 + xs.map(_.questions).sum, xs.map(_.covered).sum, xs.map(_.missing).sum)
   }
-  val program = compose[Fact, Outcome, Model](paths).toOption.get
+  val program = compose[Fact, Boolean, Model](paths).toOption.get
   type Cached = Cofree[L, Stats]
   given statsEmbed: Embed[L, Cached] = cachedEmbed(statistics)
-  val cachedProgram = compose[Fact, Outcome, Cached](paths).toOption.get
+  val cachedProgram = compose[Fact, Boolean, Cached](paths).toOption.get
   val overridePath = Path(unmuted ++ Vector(step(InDnD, true), step(DnDOverride, true),
-    step(Channel, Preference.Everything)), SendEverything)
+    step(Channel, Preference.Everything)), true)
 
   // First exercise. A single path suffices to see ana, cata and hylo.
   // None means a different answer was taken. Some(Nil) means success.
   type Cursor = Option[List[Step[Fact, ?]]]
-  def follow(path: Path[Fact, Outcome]): Coalgebra[L, Cursor] =
+  def follow(path: Path[Fact, Boolean]): Coalgebra[L, Cursor] =
     Coalgebra {
       case None => Left(None)
       case Some(Nil) => Left(Some(path.result))
@@ -83,7 +84,7 @@ object Slack:
         Right(choices(head.question)(a => Option.when(a == head.answer)(tail)))
     }
 
-  def decideWith(ask: Fact ~> Id): Algebra[L, Option[Outcome]] = Algebra {
+  def decideWith(ask: Fact ~> Id): Algebra[L, Option[Boolean]] = Algebra {
     case Left(result) => result
     case Right(b) =>
       val answer = ask(b.question)
@@ -115,10 +116,10 @@ object Slack:
     assert(sibling(after) eq sibling(original))
     val again = insert(after, additional).toOption.get
     assert((again eq after) && rebuilt == 5)
-    val conflict = additional.copy(result = SuppressDnD)
+    val conflict = additional.copy(result = false)
     assert(insert(after, conflict) == Left(Error.ConflictingOutcome))
     assert(rebuilt == 5)
-    assert(compose[Fact, Outcome, Cached](paths :+ mutedPath.copy(result = SendEverything))
+    assert(compose[Fact, Boolean, Cached](paths :+ mutedPath.copy(result = true))
       == Left(Error.ConflictingOutcome))
     assert(insert(program, mutedPath).exists(_ eq program))
     val updated = insert(program, additional).toOption.get
@@ -126,13 +127,13 @@ object Slack:
     val expectedRoutes = routes(program)
     assert(expectedRoutes.toSet == paths.toSet)
     for ps <- paths.permutations do
-      val policy = compose[Fact, Outcome, Model](ps).toOption.get
+      val policy = compose[Fact, Boolean, Model](ps).toOption.get
       assert(routes(policy) == expectedRoutes)
-      val cached = compose[Fact, Outcome, Cached](ps).toOption.get
+      val cached = compose[Fact, Boolean, Cached](ps).toOption.get
       assert(cached.head == original.head)
-    assert(insert(program, mutedPath.copy(result = SendEverything)) == Left(Error.ConflictingOutcome))
-    assert(insert(program, Path(unmuted, SendEverything)) == Left(Error.PathEndsAtBranch))
-    assert(insert(program, Path(Vector[Step[Fact, ?]](step(InDnD, true)), SendEverything)) == Left(Error.DifferentQuestions))
+    assert(insert(program, mutedPath.copy(result = true)) == Left(Error.ConflictingOutcome))
+    assert(insert(program, Path(unmuted, true)) == Left(Error.PathEndsAtBranch))
+    assert(insert(program, Path(Vector[Step[Fact, ?]](step(InDnD, true)), true)) == Left(Error.DifferentQuestions))
     assert(insert(program, mutedPath.copy(steps = mutedPath.steps :+ step(InDnD, true))) == Left(Error.PathPastLeaf))
     assert(Branch.checked(Muted, Vector(true -> 1, true -> 2)) == Left(Error.DuplicateAnswer))
     assert(Branch.checked(Muted, Vector(true -> 1)) == Left(Error.MissingAnswer))
@@ -146,19 +147,19 @@ object Slack:
             a.edges.zip(b.edges).forall { case ((_, l), (_, r)) => equivalent(l, r) }
         case _ => false)
     for n <- 0 to paths.size; subset <- paths.combinations(n); order <- subset.permutations do
-      val expected = annotate[L, Model, Stats](compose[Fact, Outcome, Model](subset).toOption.get)(statistics)
-      val cached = compose[Fact, Outcome, Cached](order).toOption.get
+      val expected = annotate[L, Model, Stats](compose[Fact, Boolean, Model](subset).toOption.get)(statistics)
+      val cached = compose[Fact, Boolean, Cached](order).toOption.get
       assert(equivalent(cached, expected))
     var snapshots = 0
     var missing = 0
     var stillMissing = 0
     // Independent specification, without using paths or the tree builder.
-    def decide(c: Facts, withOverride: Boolean): Option[Outcome] =
-      if c.muted then Some(SuppressMuted)
-      else if c.dnd && !c.overrideDnD then Some(SuppressDnD)
+    def decide(c: Facts, withOverride: Boolean): Option[Boolean] =
+      if c.muted then Some(false)
+      else if c.dnd && !c.overrideDnD then Some(false)
       else if c.dnd && !withOverride then None
-      else if c.preference == Preference.Everything then Some(SendEverything)
-      else if !c.dnd && c.mention then Some(SendMention)
+      else if c.preference == Preference.Everything then Some(true)
+      else if !c.dnd && c.mention then Some(true)
       else None
     for
       pref <- Preference.values
@@ -169,14 +170,14 @@ object Slack:
     do
       val facts = Facts(pref, muted, dnd, overrideDnD, mention)
       val alg = decideWith(reader(facts))
-      val expectedOne = Option.when(!muted && dnd && !overrideDnD)(SuppressDnD)
+      val expectedOne = Option.when(!muted && dnd && !overrideDnD)(false)
       assert(cata(one)(alg) == expectedOne && hylo(seed)(grow)(alg) == expectedOne)
       def agrees[X](s: Step[Fact, X]): Boolean = facts.answer(s.question) == s.answer
       val expected = paths.find(_.steps.forall(agrees(_)))
       val result = run(program)(reader(facts))
       assert(result == Right(expected.map(_.result)))
       assert(result == Right(decide(facts, false)))
-      assert(evaluate[Fact, Id, Cached, Option[Outcome]](original)(reader(facts)) == result)
+      assert(evaluate[Fact, Id, Cached, Option[Boolean]](original)(reader(facts)) == result)
       val revised = run(updated)(reader(facts))
       assert(revised == Right(decide(facts, true)))
       if result == Right(None) then missing += 1
@@ -189,7 +190,7 @@ object Slack:
       val (taken, traced) = run(program)(trace).run
       assert(traced == result)
       expected.foreach(p => assert(taken == p.steps))
-      assert(evaluate[Fact, Id, Cached, Option[Outcome]](after)(reader(facts)) == revised)
+      assert(evaluate[Fact, Id, Cached, Option[Boolean]](after)(reader(facts)) == revised)
       snapshots += 1
     assert((snapshots, missing, stillMissing) == (32, 6, 4))
     println(s"Slack: $snapshots contexts, $missing -> $stillMissing uncovered, ${original.head.missing} -> ${after.head.missing} holes.")

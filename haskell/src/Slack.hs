@@ -21,8 +21,6 @@ instance TestEquality Q where
   testEquality Channel Channel   = Just Refl
   testEquality _ _               = Nothing
 
-data Outcome = SuppressMuted | SuppressDnD | SendEverything | SendMention
-  deriving (Eq,Show)
 data Context = Context Bool Bool Bool Preference Bool
 
 answer :: Context -> Q x -> x
@@ -33,18 +31,18 @@ answer (Context m d o c a) = \case
   Channel -> c
   Mention -> a
 
-paths :: [Path Q Outcome]
+paths :: [Path Q Bool]
 paths =
-  [ Path [Muted :-> True] SuppressMuted
-  , Path [Muted :-> False, InDnD :-> True, Override :-> False] SuppressDnD
-  , Path [Muted :-> False, InDnD :-> False, Channel :-> Everything] SendEverything
-  , Path [Muted :-> False, InDnD :-> False, Channel :-> Mentions, Mention :-> True] SendMention ]
+  [ Path [Muted :-> True] False
+  , Path [Muted :-> False, InDnD :-> True, Override :-> False] False
+  , Path [Muted :-> False, InDnD :-> False, Channel :-> Everything] True
+  , Path [Muted :-> False, InDnD :-> False, Channel :-> Mentions, Mention :-> True] True ]
 
-extra :: Path Q Outcome
+extra :: Path Q Bool
 extra = Path [Muted :-> False, InDnD :-> True, Override :-> True,
-              Channel :-> Everything] SendEverything
+              Channel :-> Everything] True
 
-type L = Layer Q (Maybe Outcome)
+type L = Layer Q (Maybe Bool)
 data Stats = Stats Int Int Int deriving (Show, Eq)
 
 stats :: L Stats -> Stats
@@ -60,13 +58,13 @@ contexts :: [Context]
 contexts = [Context m d o c a | m <- bs, d <- bs, o <- bs,
             c <- [Everything,Mentions], a <- bs] where bs = [False,True]
 
-expected :: Bool -> Context -> Maybe Outcome
+expected :: Bool -> Context -> Maybe Bool
 expected revised (Context m d o c a)
-  | m = Just SuppressMuted
-  | d && not o = Just SuppressDnD
+  | m = Just False
+  | d && not o = Just False
   | d && not revised = Nothing
-  | c == Everything = Just SendEverything
-  | not d && a = Just SendMention
+  | c == Everything = Just True
+  | not d && a = Just True
   | otherwise = Nothing
 
 check :: IO ()
@@ -86,10 +84,10 @@ check = do
   assertThat "Slack after" (results policy after == map (expected True) contexts
                          && summary after == Stats 6 5 2)
   let conflict p = either Just (const Nothing) (insert policy before p)
-  assertThat "conflicts" (conflict (Path [] SendMention) == Just PathEndsAtBranch
-    && conflict (Path [InDnD :-> True] SendMention) == Just DifferentQuestions
-    && conflict (Path [Muted :-> True] SendMention) == Just ConflictingOutcome
-    && conflict (Path [Muted :-> True, Mention :-> False] SendMention) == Just PathPastLeaf)
+  assertThat "conflicts" (conflict (Path [] True) == Just PathEndsAtBranch
+    && conflict (Path [InDnD :-> True] True) == Just DifferentQuestions
+    && conflict (Path [Muted :-> True] True) == Just ConflictingOutcome
+    && conflict (Path [Muted :-> True, Mention :-> False] True) == Just PathPastLeaf)
   -- A duplicate must return the old root without calling build at all.
   let noRebuild = policy {build = const (error "rebuilt duplicate")}
   assertThat "duplicate" (summary (ok (insert noRebuild after extra)) == summary after)

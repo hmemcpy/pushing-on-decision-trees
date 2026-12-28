@@ -33,30 +33,27 @@ Let's pick a slice of the diagram. Follow the arrows for a top-level message in 
 
 Here are four paths I'd like to model, ignoring the thread and device checks.
 
-| Muted | DnD | Override | Channel preference | Mentioned | Outcome |
+| Muted | DnD | Override | Channel preference | Mentioned | Notify? |
 |---|---|---|---|---|---|
-| No | No | – | Mentions | Yes | SendMention |
-| No | No | – | Everything | – | SendEverything |
-| Yes | – | – | – | – | SuppressMuted |
-| No | Yes | No | – | – | SuppressDnD |
+| No | No | – | Mentions | Yes | Yes |
+| No | No | – | Everything | – | Yes |
+| Yes | – | – | – | – | No |
+| No | Yes | No | – | – | No |
 
-Look at the questions on the way down. Most have two answers, but “What are the user's notification preferences for this channel?” has a different type of answer. I'll call the things we're asking about `Fact[A]`s, where `A` is the type of the answer. We already know the possible answers from the arrows in the diagram.
+Look at the questions on the way down. Most have two answers, but “What are the user's notification preferences for this channel?” has a different type of answer. I'll call the things we're asking about `Fact[A]`s, where `A` is the type of the answer. The only result I care about is whether to send a notification.
 
 ```scala
 enum Preference:
   case Everything, Mentions
 
-enum Outcome:
-  case SendEverything, SendMention, SuppressMuted, SuppressDnD, SuppressNoMention
+enum Fact[A]:
+  case Muted       extends Fact[Boolean]
+  case InDnD       extends Fact[Boolean]
+  case DnDOverride extends Fact[Boolean]
+  case Channel     extends Fact[Preference]
+  case Mention     extends Fact[Boolean]
 
-enum Fact[A](val values: Vector[A]):
-  case Muted       extends Fact[Boolean](Vector(true, false))
-  case InDnD       extends Fact[Boolean](Vector(true, false))
-  case DnDOverride extends Fact[Boolean](Vector(true, false))
-  case Channel     extends Fact[Preference](Preference.values.toVector)
-  case Mention     extends Fact[Boolean](Vector(true, false))
-
-import Fact.*, Outcome.*
+import Fact.*
 ```
 
 The facts about a particular message and recipient are known when Slack has to make its decision. For our slice they fit in a record.
@@ -82,7 +79,7 @@ Now the tree. What lies at the other end of an arrow is another tree. To find ou
 ```scala
 enum Tree:
   case Node[A](fact: Fact[A], next: A => Tree) extends Tree
-  case Leaf(outcome: Outcome)
+  case Leaf(outcome: Boolean)
 
 import Tree.*
 ```
@@ -91,28 +88,28 @@ Let's write the decisions down. I'll also give the two cases not covered by our 
 
 ```scala
 val preferences = Node(Channel, {
-  case Preference.Everything => Leaf(SendEverything)
+  case Preference.Everything => Leaf(true)
   case Preference.Mentions =>
-    Node(Mention, mentioned => Leaf(if mentioned then SendMention else SuppressNoMention))
+    Node(Mention, mentioned => Leaf(mentioned))
 })
 
 val notifications = Node(Muted, muted =>
-  if muted then Leaf(SuppressMuted)
+  if muted then Leaf(false)
   else Node(InDnD, dnd =>
     if !dnd then preferences
     else Node(DnDOverride, overrideDnD =>
-      if overrideDnD then preferences else Leaf(SuppressDnD))))
+      if overrideDnD then preferences else Leaf(false))))
 ```
 
 And given a particular message, follow the arrows to an outcome.
 
 ```scala
-def choose(tree: Tree, facts: Facts): Outcome = tree match
+def choose(tree: Tree, facts: Facts): Boolean = tree match
   case Leaf(outcome)    => outcome
   case Node(fact, next) => choose(next(facts.answer(fact)), facts)
 
 choose(notifications, Facts(preference = Preference.Mentions, mention = true))
-// SendMention
+// true
 ```
 
 If you've seen Rúnar Bjarnason's [*The Interpreter Pattern Revisited*](https://www.youtube.com/watch?v=hmX2s3pe_qk), the `facts` argument should look familiar. I don't really need a `Facts` here, just the ability to answer any `Fact[A]`. Cats' `Fact ~> Id` has exactly that signature.
@@ -122,7 +119,7 @@ def reader(facts: Facts): Fact ~> Id =
   new (Fact ~> Id):
     def apply[A](q: Fact[A]): A = facts.answer(q)
 
-def choose(tree: Tree)(ask: Fact ~> Id): Outcome = tree match
+def choose(tree: Tree)(ask: Fact ~> Id): Boolean = tree match
   case Leaf(outcome)    => outcome
   case Node(fact, next) => choose(next(ask(fact)))(ask)
 ```
@@ -141,7 +138,28 @@ def choose[Q[_], A](tree: Tree[Q, A])(ask: Q ~> Id): A = tree match
   case Tree.Node(q, next)  => choose(next(ask(q)))(ask)
 ```
 
-Now, back to my original intuition. To unfold a tree from a seed I need to describe one layer without having to provide the whole tree. Just as Rob does with [`ProfF`](https://github.com/tpolecat/cofree/blob/sbtb/tut/slides.html), let's replace the recursive type with a type parameter.
+Look at that continuation in `Node`: `X => Tree[Q, A]`. If asking a question were itself a tree returning an `X`, this is exactly the function I'd pass to `flatMap`!
+
+In Cats, asking the question without interpreting it is `Free.liftF(q)`, of type `Free[Q, X]`. With `Tree[Q, A]` replaced by `Free[Q, A]`, `Node(q, next)` is literally `Free.liftF(q).flatMap(next)`. A leaf is just `pure`. Here's the conversion from the tree I already have.
+
+```scala
+def toProgram[Q[_], A](tree: Tree[Q, A]): Free[Q, A] = tree match
+  case Tree.Leaf(a)       => Free.pure(a)
+  case Tree.Node(q, next) => Free.liftF(q).flatMap(x => toProgram(next(x)))
+```
+
+In other words, I don't even need my own tree type to describe the questions or run the policy. That's `Free[Q, A]`! And here's the rest of Rúnar's interpreter.
+
+```scala
+def choose[Q[_], A](program: Free[Q, A])(ask: Q ~> Id): A =
+  program.foldMap(ask)
+```
+
+### Where are the children?
+
+This gives me a way to follow a single path. But I want to inspect the other paths, too, and eventually build a policy by composing the four paths from the beginning. To merge two paths at a common question, I need to find or insert the child for a particular answer. I need the branches as data, not as an opaque continuation.
+
+Back to my original intuition: to unfold a tree, I need to describe a single layer without supplying the rest of the tree. Just as Rob does with [`ProfF`](https://github.com/tpolecat/cofree/blob/sbtb/tut/slides.html), let's abstract over the recursive position.
 
 ```scala
 enum TreeF[Q[_], A, R]:
@@ -164,20 +182,19 @@ type Tree[Q[_], A] = Fix[[R] =>> TreeF[Q, A, R]]
 
 Scala 3's type lambda `[R] =>> TreeF[Q, A, R]` fixes the question and outcome types, leaving a type constructor in `R` to pass to `Fix`.
 
-Look at `TreeF` again. It's a sum: either a value of type `A`, or a question with a continuation into `R`. The latter is itself a functor in `R` - all I'd have to do is compose another function with `next`. If I call that functor `F`, our fixpoint is `Fix[[R] =>> Either[A, F[R]]]`.
-
-Hang on. That's the shape of `Free[F, A]`!
-
-### Where are the children?
-
-I'd like to be able to inspect the tree itself, not just follow one arrow using a set of facts. That's what the `values` on each `Fact` are for. To do this for any kind of question I need a way to get all of its possible answers, independent of how we answer it.
+But the `Node` in `TreeF` still has a function for its continuation. I can supply an answer and get the next layer, but I can't tell what all the possible answers are from `Q[X]`. In Slack I know them from the diagram. That's another thing I can supply from the outside.
 
 ```scala
 trait AnswerSpace[Q[_]]:
   def values[X](q: Q[X]): Vector[X]
 
 given AnswerSpace[Fact] with
-  def values[X](q: Fact[X]): Vector[X] = q.values
+  def values[X](q: Fact[X]): Vector[X] = q match
+    case Muted       => Vector(true, false)
+    case InDnD       => Vector(true, false)
+    case DnDOverride => Vector(true, false)
+    case Channel     => Preference.values.toVector
+    case Mention     => Vector(true, false)
 ```
 
 I can represent the continuation `X => R` as a table of answers and children. Each branch has its own answer type. Mapping over the branch changes the children but leaves the question and the labels alone.
@@ -209,26 +226,40 @@ object Branch:
 import Branch.choices
 ```
 
-With that representation, `TreeF` is an `Either` of a leaf value and a branch. I'll call the single layer `View` and use Cats' `Free` for the recursive tree.
+With that representation, `TreeF` is just an `Either` of a leaf value or a branch. The fixpoint `Fix[[R] =>> Either[A, Branch[Q, R]]]` looks familiar, too. It's the shape of `Free`, this time over a functor of explicit branches rather than questions. I'll call the single layer `View`.
 
 ```scala
 type View[Q[_], A, R] = Either[A, Branch[Q, R]]
 type Tree[Q[_], A] = Free[[R] =>> Branch[Q, R], A]
-type Model = Tree[Fact, Outcome]
+type Model = Tree[Fact, Boolean]
 ```
 
 `Leaf(a)` becomes `Free.pure(a)`, a layer of children becomes `Free.roll(branch)`, and `tree.resume.swap` gives me the layer back as a `View`.
 
-### Unfold the tree
-
-We can finally get back to the original problem. When building the Slack tree I don't need to provide entire subtrees for each question. I can give each stage of the flowchart a name and describe where to go for each answer. The type of a single layer will be `View[Fact, Outcome, R]`. I'll fix the question and leaf types and leave the recursive position open, since it's going to change.
+Can I recover this tree from the program I already wrote? `Free.mapK` requires a `Q[X] => Branch[Q, X]`, for any answer type `X`. The table is just the possible answers, each pointing to itself. The program's own continuations tell me what happens next.
 
 ```scala
-type L[R] = View[Fact, Outcome, R]
+def tabulate[Q[_]: AnswerSpace, A](program: Free[Q, A]): Tree[Q, A] =
+  type B[R] = Branch[Q, R]
+  Free.defer[B, A](
+    program.mapK(new (Q ~> B):
+      def apply[X](q: Q[X]): B[X] = choices(q)(identity)
+    )
+  )
+```
+
+So I have two representations of the decision: a program of questions, and a tree with answer-labelled children. I can inspect a layer of the latter using `resume`, or fold over it. Let's see how to construct that tree from a seed, independently of the program.
+
+### Unfold the tree
+
+We can finally get back to the original problem. When building the Slack tree I don't need to provide entire subtrees for each question. I can give each stage of the flowchart a name and describe where to go for each answer. The type of a single layer will be `View[Fact, Boolean, R]`. I'll fix the question and leaf types and leave the recursive position open, since it's going to change.
+
+```scala
+type L[R] = View[Fact, Boolean, R]
 
 enum Stage:
   case Start, CheckDnD, CheckOverride, CheckChannel, CheckMention
-  case Finish(result: Outcome)
+  case Finish(result: Boolean)
 
 import Stage.*
 ```
@@ -237,14 +268,14 @@ What do I need from a given `Stage`? An `L[Stage]` - either I'm done, or I have 
 
 ```scala
 val next = Coalgebra[L, Stage] {
-  case Start => Right(choices(Muted)(a => if a then Finish(SuppressMuted) else CheckDnD))
+  case Start => Right(choices(Muted)(a => if a then Finish(false) else CheckDnD))
   case CheckDnD => Right(choices(InDnD)(a => if a then CheckOverride else CheckChannel))
-  case CheckOverride => Right(choices(DnDOverride)(a => if a then CheckChannel else Finish(SuppressDnD)))
+  case CheckOverride => Right(choices(DnDOverride)(a => if a then CheckChannel else Finish(false)))
   case CheckChannel => Right(choices(Channel) {
-    case Preference.Everything => Finish(SendEverything)
+    case Preference.Everything => Finish(true)
     case Preference.Mentions => CheckMention
   })
-  case CheckMention => Right(choices(Mention)(a => Finish(if a then SendMention else SuppressNoMention)))
+  case CheckMention => Right(choices(Mention)(a => Finish(a)))
   case Finish(result) => Left(result)
 }
 ```
@@ -254,15 +285,15 @@ val next = Coalgebra[L, Stage] {
 ```scala
 def build(s: Stage): Model = next(s) match
   case Left(a)  => Free.pure(a)
-  case Right(b) => Free.roll[[R] =>> Branch[Fact, R], Outcome](b.map(build))
+  case Right(b) => Free.roll[[R] =>> Branch[Fact, R], Boolean](b.map(build))
 ```
 
 ### Fold the tree
 
-Now let's look at `choose` again. I want to end up with an `Outcome`, so suppose somebody's done all the recursive calls for me. Instead of a branch of trees, I have a branch of outcomes. What's left is a function from `L[Outcome]` to `Outcome`. Droste calls that an `Algebra[L, Outcome]`.
+Now let's look at `choose` again. I want to end up with a `Boolean`, so suppose somebody's done all the recursive calls for me. Instead of a branch of trees, I have a branch of outcomes. What's left is a function from `L[Boolean]` to `Boolean`. Droste calls that an `Algebra[L, Boolean]`.
 
 ```scala
-def select(ask: Fact ~> Id): Algebra[L, Outcome] = Algebra {
+def select(ask: Fact ~> Id): Algebra[L, Boolean] = Algebra {
   case Left(result) => result
   case Right(b) =>
     val answer = ask(b.question)
@@ -302,7 +333,7 @@ given Project[L, Model] with
 given Embed[L, Model] with
   def algebra = Algebra {
     case Left(a) => Free.pure(a)
-    case Right(b) => Free.roll[[R] =>> Branch[Fact, R], Outcome](b)
+    case Right(b) => Free.roll[[R] =>> Branch[Fact, R], Boolean](b)
   }
 ```
 
@@ -311,7 +342,7 @@ Mapping over `L` means mapping over the right side of the `Either` and then over
 ```scala
 val ask = reader(Facts(dnd = true))
 val tree = ana[L, Stage, Model](Start)(next)
-val result = cata(tree)(select(ask))           // SuppressDnD
+val result = cata(tree)(select(ask))           // false
 ```
 
 What if I only care about the decision? I build a layer solely to take it apart again. If I inline the construction and subsequent projection, all that's left is the coalgebra, the algebra and the recursion between them. I've taken off the Droste wrappers to make the types a bit easier to read.
@@ -327,7 +358,7 @@ There's my `hylo`! I don't even need to say what kind of tree I would have const
 assert(hylo(Start)(next)(select(ask)) == result)
 ```
 
-Same answer as `choose` on all 32 combinations of facts. I've gone from a policy written directly as a tree to a description of how to build it, and from a recursive interpreter to a description of what a layer means. `hylo` combines those two descriptions.
+Same answer as `choose`, `foldMap` on the program and the fold over its tabulated tree, on all 32 combinations of facts. The checks also compare the paths of the tabulated tree with those of the tree constructed by `ana`. I've gone from a policy written directly as a tree to a description of how to build it, and from a recursive interpreter to a description of what a layer means. `hylo` combines those two descriptions.
 
 There is one semantic distinction worth keeping in mind. `choose` asks the questions along a single path. The fold selects an outcome from a layer whose children have already been interpreted. For Slack that makes no difference - the facts are already known. Would it still be true if I had to ask a person?
 
@@ -408,7 +439,7 @@ given AnswerSpace[Question] with
 And here's the more interesting bit. Remember the `Q[_]` and the `A` we abstracted over in Slack?
 
 ```scala
-type SlackLayer[R] = View[Slack.Fact, Slack.Outcome, R]
+type SlackLayer[R] = View[Slack.Fact, Boolean, R]
 type L[R]          = View[Question, Guess, R]
 ```
 
@@ -426,7 +457,7 @@ val next = Coalgebra[L, Game] { game =>
 
 Compare this with the Slack coalgebra. Where `choices(Muted)` had two possible `Stage`s, `choices(Question.Observe(attr))` has three possible `Game`s. One tree ends in notification outcomes, the other in guesses. The business of building and consuming the tree hasn't changed.
 
-Which was not at all what I set out to do! There's one rather important difference between the two examples, though. My son's the one supplying the answer. Remember that we abstracted away the facts entirely in Slack and passed a `Question ~> Id`. Here I need a `Question ~> IO` instead. I can use the `ask` I already wrote.
+Which was not at all what I set out to do! There's one rather important difference between the two examples, though. My son's the one supplying the answer. Remember that we abstracted away the facts entirely in Slack and passed a `Fact ~> Id`. Here I need a `Question ~> IO` instead. I can use the `ask` I already wrote.
 
 ```scala
 val console = new (Question ~> IO):
@@ -434,7 +465,7 @@ val console = new (Question ~> IO):
     case Question.Observe(attr) => ask(attr)
 ```
 
-`select` was a function from `L[Outcome]` to `Outcome`. If I try to write the same interpreter for the game, it can't give me a `Guess` without asking a question. It gives me an `IO[Guess]`. What happens to my nice little `hylo` when there's an `IO` involved?
+`select` was a function from `L[Boolean]` to `Boolean`. If I try to write the same interpreter for the game, it can't give me a `Guess` without asking a question. It gives me an `IO[Guess]`. What happens to my nice little `hylo` when there's an `IO` involved?
 
 ```scala
 // step  : S => M[F[S]]
@@ -466,9 +497,9 @@ I can pass `next` and `chooseOne` to the very same `hylo` I used for Slack. Now 
 
 I could just ask the question in the step, as in `playDirect` above, and return a single next state. If I only wanted to play the game, that would do nicely. The reason I started modelling the thing as a tree, though, was that I'd like to see what questions the genie could ask for different answers - for example, to replay a known sequence of answers in a test, or inspect what would happen if my son had answered differently. I'd like the conversation itself to be a value, independently of its interpretation.
 
-### Two uses for Free
+### The same Free, different questions
 
-Remember `Node(q, next)` and its `X => Tree[Q, A]`? If I can express a question as a `Free[Q, X]`, that continuation is exactly what `flatMap` expects. I'd like to describe a question and what to do with the answer, leaving the business of supplying one until later.
+That's exactly what we got from the original Slack `Node`: `Free[Q, A]`, a description of questions and continuations. In the guessing game, asking a question is simply:
 
 ```scala
 def observe(attr: Attribute): Free[Question, Answer] =
@@ -495,7 +526,7 @@ val program = Free.defer[Question, Guess](Monad[Program].tailRecM(initial)(step)
 val play = program.foldMap(console)
 ```
 
-And there's the `foldMap` Rúnar gets to at the end of his talk! This time I'm interpreting a description of a conversation, with `console` supplying the meaning of each question. Earlier, I was interpreting an explicitly branched tree.
+Same `foldMap`, different interpreter. This time I'm asking my son instead of reading Slack's facts.
 
 The `defer` keeps construction of the next question inside the description of the conversation.
 
@@ -503,31 +534,13 @@ Try answering yes three times. Musician, male, metal. James Hetfield, with 98.97
 
 ### Where did my tree go?
 
-I can now play the game with a real person or with a simulated character, just by changing the interpreter. But how do I inspect its other possible continuations, or test that every route to a guess stops without repeating a question? What was rather useful about the Slack questions was that I could enumerate the answers. I didn't need that ability to *play*.
+To inspect the other possible answers, I already have exactly the function I need from Slack.
 
 ```scala
-// Describe a conversation
-type Program[A] = Free[Question, A]
-
-// Inspect its possible continuations
-type GameTree[A] = Free[[R] =>> Branch[Question, R], A]
+val gameTree = tabulate(program)
 ```
 
-Here's the bit I particularly like. I can turn a `Q[X]` into a `Branch[Q, X]`. What do I put against each possible answer? The answer itself! The rest of the program already knows what to do with it.
-
-```scala
-def tabulate[Q[_]: AnswerSpace, A](script: Free[Q, A]): Tree[Q, A] =
-  type B[R] = Branch[Q, R]
-  Free.defer[B, A](
-    script.mapK(new (Q ~> B):
-      def apply[X](q: Q[X]): B[X] = choices(q)(identity)
-    )
-  )
-```
-
-The natural transformation here is beautifully uninteresting. For `Observe(Musician)` it produces the table `Yes -> Yes`, `No -> No`, `Unknown -> Unknown`. The continuation in `program` supplies the Bayesian update. I've managed to recover the tree without having to write a second version of the game.
-
-The `defer` around `mapK` keeps the translation suspended until we expose a layer. Resuming the translated tree gives me the question and its three continuations. The checks recover all 233 paths and replay each one against the original program, checking the questions and the final guess.
+The transformation maps `Observe(Musician)` to the table `Yes -> Yes`, `No -> No`, `Unknown -> Unknown`. The continuation in `program` supplies the Bayesian update. Resuming the tree gives the question and its three continuations. The checks recover all 233 paths and replay each one against the original program, checking the questions and the final guess.
 
 Two qualifications. Finite answers don't guarantee a finite game. Removing a question on every turn does. And if a question returns an `Int` but its table only allows 0 and 1, `foldMap` will happily accept 2. The tree evaluator reports `InvalidAnswer` in that case.
 
@@ -535,7 +548,7 @@ Remember my muted channel? We can also run the tree from the first example by fo
 
 ```scala
 val muted = Slack.Facts(muted = true)
-val answer = run(tree)(Slack.reader(muted))  // Right(SuppressMuted)
+val answer = run(tree)(Slack.reader(muted))  // Right(false)
 ```
 
 And `run` takes the tree and an `ask: Q ~> F` for any `Monad[F]`. Its evaluator asks for one layer with `Project`, obtains the answer and uses `tailRecM` to continue with the selected child. That is the same interpretation we wrote as `choose`.
@@ -548,11 +561,11 @@ I'm in Do Not Disturb. I haven't muted the channel. You've overridden DnD. Do I 
 
 I supplied the extra branches in my original tree. Given only those four paths? Beats me. I haven't written that path yet.
 
-The original `Tree` required an `Outcome` at every leaf. Fortunately we abstracted over the result type a while ago. `None` means we haven't supplied that path yet. `Some(SuppressDnD)` means we did, and decided to suppress the notification.
+The original `Tree` required a `Boolean` at every leaf. Fortunately we abstracted over the result type a while ago. `None` means we haven't supplied that path yet. `Some(false)` means we did, and decided to suppress the notification.
 
 ```scala
 type Policy[Q[_], A] = Tree[Q, Option[A]]
-type Model = Policy[Fact, Outcome]
+type Model = Policy[Fact, Boolean]
 ```
 
 Here's how I can describe the DnD path. Just as in `Branch`, the question and the answer have to agree on `X`. I'm quite happy to forget what `X` was once I've paired them up.
@@ -563,16 +576,16 @@ final case class Path[Q[_], A](steps: Vector[Step[Q, ?]], result: A)
 
 val dndPath = Path(Vector[Step[Fact, ?]](
   Step(Muted, false), Step(InDnD, true), Step(DnDOverride, false)
-), SuppressDnD)
+), false)
 ```
 
 I know how to build the tree for one path already. Its seed is the remaining steps, if I'm still on that path. `Some(Nil)` means I matched the entire path. `None` means I took a wrong turn somewhere, and the answer on that branch is unspecified.
 
 ```scala
-type L[R] = View[Fact, Option[Outcome], R]
+type L[R] = View[Fact, Option[Boolean], R]
 type Cursor = Option[List[Step[Fact, ?]]]
 
-def follow(path: Path[Fact, Outcome]): Coalgebra[L, Cursor] =
+def follow(path: Path[Fact, Boolean]): Coalgebra[L, Cursor] =
   Coalgebra {
     case None => Left(None)
     case Some(Nil) => Left(Some(path.result))
@@ -694,8 +707,8 @@ One subtlety. If I supply a different layer to `Descend` and none of the childre
 type Cached = Cofree[L, Stats]
 given statsEmbed: Embed[L, Cached] = cachedEmbed(statistics)
 
-val plain  = compose[Fact, Outcome, Model](paths)
-val cached = compose[Fact, Outcome, Cached](paths)
+val plain  = compose[Fact, Boolean, Model](paths)
+val cached = compose[Fact, Boolean, Cached](paths)
 ```
 
 The fifth path rebuilds three existing questions, adds a fourth and fills one leaf. The other subtrees are shared between versions of the policy.

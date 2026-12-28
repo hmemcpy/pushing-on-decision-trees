@@ -81,6 +81,8 @@ def decide(tree: SlackTree, ctx: Context): Outcome = tree match
 
 If I'm in DnD and you override it, I get the message. If I've muted the channel, you can override DnD to your heart's content.
 
+If you've seen Rúnar Bjarnason's excellent talk [*The Interpreter Pattern Revisited*](https://www.youtube.com/watch?v=hmX2s3pe_qk), this might look suspiciously familiar! I've just implemented the Interpreter pattern from the GoF book. `SlackTree` is a little language for describing notification policies. `Done` is a terminal expression, `Ask` is a nonterminal expression, and `decide` interprets the expression given a `Context`.
+
 There's a recursive data type and a recursive function operating on it. I can see where the fold might come from. I've cheated somewhat with the unfold, having written out the entire tree by hand.
 
 ### How much of this is Slack?
@@ -273,6 +275,8 @@ def collapse[A](tree: DecisionTree[Question, Outcome])(alg: Algebra[L, A]): A =
     case DecisionTree.Ask(b)  => alg(Right(b.map(child => collapse(child)(alg))))
 ```
 
+There's another familiar idea from Rúnar's talk here. The interpretation is now a choice of algebra. The tree itself doesn't have to know whether I want a notification decision or the number of questions.
+
 Read `build` and `collapse` side by side. In one direction I have a function of type `Stage => L[Stage]` and I supply the constructors. In the other I pattern match on those very same constructors and supply a function of type `L[A] => A`.
 
 If I abstract over `Stage`, `L`, and the type of the finished tree, the two operations I need are
@@ -297,6 +301,8 @@ That second signature looked awfully familiar to me. Reverse the two sides of th
 type Tree[Q[_], A] = Free[[R] =>> Branch[Q, R], A]
 type Model = Tree[Question, Outcome]
 ```
+
+Which is rather amusing in light of the Interpreter pattern above. Rúnar arrives at `Free` by abstracting over the terminal value and the functor describing the nonterminal expression. We've done almost exactly the same thing with our decision tree. That functor in our case is `Branch[Q, *]` (see [slides 55-60](https://www.dropbox.com/s/9pjla37wg3imnvg/Interpreter.pdf)).
 
 There's also a rather nice interpretation of `flatMap` here. For every possible outcome, tell me what to do next. I've just grafted a tree onto each leaf. I haven't had to write a `Monad` instance for my tree. In fact, I've managed to get rid of the `DecisionTree` definition altogether!
 
@@ -501,6 +507,8 @@ The type I ended up with is `Game => Program[Either[Game, Guess]]`. There's only
 val program = Free.defer[Question, Guess](Monad[Program].tailRecM(initial)(step))
 val play = program.foldMap(console)
 ```
+
+And there's the `foldMap` Rúnar gets to at the end of his talk! This time I'm interpreting a description of a conversation, with `console` supplying the meaning of each question. Earlier, I was interpreting an explicitly branched tree.
 
 The `defer` is deliberate. I don't even want to score the first batch of questions until somebody runs the program.
 

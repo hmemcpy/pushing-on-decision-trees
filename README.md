@@ -1,6 +1,6 @@
 # Pushing on decision trees
 
-Some time ago I came across a diagram describing what Slack has to go through in order to decide whether to send me a notification. I remember looking at it and thinking - well, this looks an awful lot like a decision tree!
+Nearly ten years ago I came across a diagram describing what Slack has to go through in order to decide whether to send me a notification. I remember looking at it and thinking - well, this looks an awful lot like a decision tree!
 
 Which, having seen Zainab Ali's talk on decision trees, got me thinking. Given some initial state or configuration, I should be able to *unfold* it into a tree. And given a particular message and my notification settings, I should be able to *fold* that tree into an answer.
 
@@ -8,7 +8,7 @@ So, an `ana` followed by a `cata`. And if all I'm interested in is the answer, I
 
 There, I've saved you the trouble of reading the rest of this README :)
 
-What I wanted to find out was whether I'd actually arrive at any of the above if I sat down to model Slack's notifications in Scala. I thought this would be a good opportunity to try an approach I'd seen in Rob Norris's talk - start with a concrete data type and see what happens if I start abstracting over parts of it.
+The idea has been in my head ever since, but I'd never quite worked out how to get from that diagram to a `hylo` - until now. I wanted to sit down and model Slack's notifications in Scala and see if I'd actually arrive at one. A good opportunity to try an approach I'd seen in Rob Norris's talk - start with a concrete data type and see what happens if I start abstracting over parts of it.
 
 ### Before we start
 
@@ -155,9 +155,9 @@ def decide[A](tree: Decision[A])(ask: Question ~> Id): A = tree match
   case Decision.Ask(q, next) => decide(next(ask(q)))(ask)
 ```
 
-That works nicely for `decide`. Now suppose I'd like to *count* the questions. How do I get at all the children of a function?
+That works nicely for `decide`. But I wanted to be able to *build* a tree first, without having to supply the user's notification settings. With `next` being a function, how do I get the subtrees for all the possible answers?
 
-In this example I happen to know all the possible values of `X`. I can apply the function to each of them and keep the results.
+In Slack's case I happen to know all the possible values of `X`. I can apply the function to each of them and keep the results.
 
 ```scala
 def alternatives[R](next: Preference => R): Vector[(Preference, R)] =
@@ -223,7 +223,7 @@ enum DecisionTree[Q[_], A]:
   case Ask(branch: Branch[Q, DecisionTree[Q, A]])
 ```
 
-Compare this with the original `SlackTree`. We started with two recursive occurrences. We've moved them into `Branch`, which, incidentally, knows absolutely nothing about recursion. I can put a tree at the end of each edge. I can just as easily put an `Int` there.
+Compare this with the original `SlackTree`. We started with two recursive occurrences. We've moved them into `Branch`, which, incidentally, knows absolutely nothing about recursion. I can put a tree at the end of each edge, but I don't have to. I could put something that tells me how to build that tree instead.
 
 ### Abstract over the recursive bit
 
@@ -274,16 +274,9 @@ def select(ask: Question ~> Id): Algebra[L, Outcome] = Algebra {
 
 The `.get` relies on the closed enums and the exhaustive table. The general evaluator checks for answers outside the declared domain.
 
-Here's the bit that's easy to miss. In `next`, the value at the other end of the edge was a `Stage`. By the time `select` gets it, it's an `Outcome`. If I want to count questions, it's an `Int`.
+In `next`, the value at the other end of the edge was a `Stage`. By the time `select` gets it, it's an `Outcome`. All that's left is to do the recursive calls and pass the resulting layer to `select`.
 
-```scala
-val count = Algebra[L, Int] {
-  case Left(_) => 0
-  case Right(b) => 1 + b.edges.map(_._2).sum
-}
-```
-
-I can now write the recursive bit once for both algebras. I've left the type of the tree painfully specific on purpose.
+Since the recursive function itself doesn't care what an `Outcome` is, I can abstract over its result type, too. I've kept the input tree specific to Slack for now.
 
 ```scala
 def collapse[A](tree: DecisionTree[Question, Outcome])(alg: Algebra[L, A]): A =
@@ -292,7 +285,7 @@ def collapse[A](tree: DecisionTree[Question, Outcome])(alg: Algebra[L, A]): A =
     case DecisionTree.Ask(b)  => alg(Right(b.map(child => collapse(child)(alg))))
 ```
 
-There's the other half of Rúnar's trick. We got rid of the interpreter's dependency on `Context` by passing in the function answering questions. Now we've extracted the recursion from the interpreter, too. The interpretation is a choice of algebra: `select(ask)` for a notification decision, `count` for the number of questions.
+There's the other half of Rúnar's trick. We got rid of the interpreter's dependency on `Context` by passing in the function answering questions. Now we've extracted the recursion from the interpreter, too. What's specific to interpreting Slack's notification decision is entirely contained in `select(ask)`.
 
 Read `build` and `collapse` side by side. In one direction I have a function of type `Stage => L[Stage]` and I supply the constructors. In the other I pattern match on those very same constructors and supply a function of type `L[A] => A`.
 
@@ -344,10 +337,8 @@ With them in scope, here's the experiment I wanted to do in the first place.
 val ask = reader(Context(dnd = true))
 val tree = ana[L, Stage, Model](Start)(next)
 val result = cata(tree)(select(ask))           // SuppressDnD
-val questions = cata(tree)(count)             // 3
 
 assert(hylo(Start)(next)(select(ask)) == result)
-assert(hylo(Start)(next)(count) == questions)
 ```
 
 If I inline the construction of a layer immediately followed by taking it apart, I'm left with this little function. I've taken off the Droste wrappers to make the types a bit easier to read.
@@ -359,7 +350,19 @@ def fused[F[_]: Functor, S, A](s: S)(grow: S => F[S])(join: F[A] => A): A =
 
 So, yes. It works. The checks compare the original recursive function, the two passes and the fused version on all eight combinations of settings. The actual implementation uses `Eval` for stack safety.
 
-There's a catch. Suppose I've muted the channel. How many questions does the original `decide` ask? One. How many times does the fused version call `ask`?
+Now that the interpretation is a separate function, there's nothing stopping me from doing something else with the tree. If I want to know how many questions it contains, I just supply a different algebra.
+
+```scala
+val count = Algebra[L, Int] {
+  case Left(_) => 0
+  case Right(b) => 1 + b.edges.map(_._2).sum
+}
+
+val questions = cata(tree)(count)             // 3
+assert(hylo(Start)(next)(count) == questions)
+```
+
+There's a catch with the original decision, though. Suppose I've muted the channel. How many questions does the original `decide` ask? One. How many times does the fused version call `ask`?
 
 Three.
 

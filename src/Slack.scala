@@ -7,7 +7,6 @@ import Schemes.*, Schemes.given
 
 /** An intentionally incomplete policy with ordered questions. */
 object Slack:
-  import Decisions.*
 
   enum Preference:
     case Everything, Mentions

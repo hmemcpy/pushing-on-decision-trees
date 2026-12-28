@@ -11,7 +11,6 @@ import Schemes.*, Schemes.given
   * Feature bins follow her repository; names and post-event fields are omitted.
   */
 object Titanic:
-  import Decisions.*
   import scala.util.Random
 
   enum Sex:

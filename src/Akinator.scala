@@ -8,7 +8,6 @@ import Schemes.*, Schemes.given
 
 /** A small original Akinator-style Bayesian model. No stringly typed attributes. */
 object Akinator:
-  import Decisions.*
 
   enum Attribute(val prompt: String):
     case Real extends Attribute("Is your character a real person?")

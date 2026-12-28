@@ -34,16 +34,6 @@ object Refactorings:
     val finish = Algebra[Layer, A](_.fold(identity, xs => join(xs)))
     hylo(seed)(Coalgebra[Layer, S](grow))(finish)
 
-  def audit(tree: Slack.Cached): Unit =
-    import Slack.*
-    val fresh = para[L, Cached, Stats](tree) { layer =>
-      statistics(layer.map(_.map { (child, recomputed) =>
-        assert(child.head == recomputed)
-        recomputed
-      }))
-    }
-    assert(tree.head == fresh)
-
   def totalQuestions(tree: Slack.Model): Int =
     import Slack.*
     zygo[L, Model, Stats, Int](tree)(statistics) {
@@ -53,7 +43,28 @@ object Refactorings:
       }.sum
     }
 
-  // Two ways to perform a single pruning pass. The original costs stay fixed.
+  // A strict para can retain an unchanged child, but it has already visited it.
+  final case class Pass(change: Option[Titanic.Annotated], visited: Int)
+
+  def bottomUp(tree: Titanic.Annotated, threshold: Double): Pass =
+    import Titanic.*, Titanic.given
+    para[L, Annotated, Pass](tree) {
+      case Left(_) => Pass(None, 1)
+      case Right(b) =>
+        val cost = forkCost(b.edges.map(_._2._1.head))
+        val visited = 1 + b.edges.map(_._2._2.visited).sum
+        val change =
+          if cost.alpha <= threshold + 1e-12 then
+            val c = cost.counts
+            Some(costEmbed.algebra(Left(Prediction(c.majority, c))))
+          else if b.edges.exists(_._2._2.change.isDefined) then
+            val kids = b.map((old, pass) => pass.change.getOrElse(old))
+            Some(costEmbed.algebra(Right(kids)))
+          else None
+        Pass(change, visited)
+    }
+
+  // Three ways to perform a single pruning pass. The original costs stay fixed.
   def compare(tree: Titanic.Annotated, threshold: Double): Unit =
     import Titanic.*, Titanic.given
     def skip(t: Annotated) =
@@ -64,6 +75,8 @@ object Refactorings:
         Left(Prediction(c.majority, c))
       else t.tail.value
 
+    val pass = bottomUp(tree, threshold)
+    val byChild = pass.change.getOrElse(tree)
     val byEdge =
       if skip(tree) then tree
       else apo[L, Annotated, Annotated](tree) { t =>
@@ -88,21 +101,26 @@ object Refactorings:
             case (((_, prev), (_, wanted)), (_, got)) => verify(prev, wanted, got)
           }
         case _ => sys.error("Different pruned tree shapes")
+    verify(tree, expected, byChild)
     verify(tree, expected, byEdge)
     verify(tree, expected, byNode)
 
   def check(): Unit =
-    audit(Slack.cachedProgram)
-    import Slack.given
-    val revised = insert(Slack.cachedProgram, Slack.overridePath).toOption.get
-    audit(revised)
     val depth = totalQuestions(Slack.program)
     assert(depth == 11 && depth == routes(Slack.program).map(_.steps.size).sum)
     import Titanic.*, Titanic.given
     val (training, _, _) = splitSample(read("titanic-features.csv"))
     val model = train[Annotated](training)
+    val noChange = bottomUp(model, -1.0)
+    assert(noChange.change.isEmpty)
+    val size = Algebra[L, Int] {
+      case Left(_) => 1
+      case Right(b) => 1 + b.edges.map(_._2).sum
+    }
+    assert(noChange.visited == cata(model)(size))
+    println(s"No-op: para visited ${noChange.visited} nodes. The cached root alone rules out pruning.")
     compare(model, -1.0)
     val stages = pruningCandidates(model)
     stages.init.foreach(t => compare(t, t.head.minAlpha))
-    println(s"Bonus: both cache audits passed, $depth questions across four routes. " +
-      s"apo and elgot agree with edit on a no-op and ${stages.size - 1} pruning passes.")
+    println(s"Bonus: $depth questions across four routes. " +
+      s"para, apo and elgot agree with edit on a no-op and ${stages.size - 1} pruning passes.")

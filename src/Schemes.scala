@@ -39,10 +39,10 @@ object Schemes:
   /** Descend rebuilds its layer only if a child changes. Use Replace for
     * unconditional changes. None on a child skips its plan and projection.
     */
-  enum Edit[F[_], T, S]:
+  enum Edit[F[_], T, R]:
     case Keep()
     case Replace(layer: F[T])
-    case Descend(children: F[(T, Option[S])])
+    case Descend(children: F[(T, Option[R])])
 
   given traverseEdit[F[_]: Traverse, T]: Traverse[[R] =>> Edit[F, T, R]] with
     // Only a Some in Descend is a recursive position.

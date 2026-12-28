@@ -89,6 +89,7 @@ object Checks:
   else if args.contains("--bonus") then Refactorings.check()
   else
     Checks.laws()
+    FromSlack.check()
     Slack.check()
     Akinator.check()
     Titanic.check("titanic-features.csv", checkFixture = true)

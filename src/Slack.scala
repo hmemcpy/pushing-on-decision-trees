@@ -11,56 +11,51 @@ object Slack:
   enum Preference:
     case Everything, Mentions
   enum Outcome:
-    case SendEverything, SendMention, SuppressMuted, SuppressDnD
+    case SendEverything, SendMention, SuppressMuted, SuppressDnD, SuppressNoMention
 
-  enum Question[A]:
-    case Muted extends Question[Boolean]
-    case InDnD extends Question[Boolean]
-    case DnDOverride extends Question[Boolean]
-    case Channel extends Question[Preference]
-    case Mention extends Question[Boolean]
+  enum Fact[A](val values: Vector[A]):
+    case Muted extends Fact[Boolean](Vector(true, false))
+    case InDnD extends Fact[Boolean](Vector(true, false))
+    case DnDOverride extends Fact[Boolean](Vector(true, false))
+    case Channel extends Fact[Preference](Preference.values.toVector)
+    case Mention extends Fact[Boolean](Vector(true, false))
 
-  import Question.*
+  import Fact.*
   import Outcome.*
 
-  given AnswerSpace[Question] with
-    def values[A](q: Question[A]): Vector[A] = q match
-      case Muted       => Vector(true, false)
-      case InDnD       => Vector(true, false)
-      case DnDOverride => Vector(true, false)
-      case Channel     => Preference.values.toVector
-      case Mention     => Vector(true, false)
+  given AnswerSpace[Fact] with
+    def values[A](q: Fact[A]): Vector[A] = q.values
 
-  case class Context(
+  case class Facts(
       preference: Preference = Preference.Everything,
       muted: Boolean = false,
       dnd: Boolean = false,
       overrideDnD: Boolean = false,
       mention: Boolean = false
   ):
-    def answer[A](q: Question[A]): A = q match
+    def answer[A](q: Fact[A]): A = q match
       case Muted       => muted
       case InDnD       => dnd
       case DnDOverride => overrideDnD
       case Channel     => preference
       case Mention     => mention
 
-  def reader(context: Context): (Question ~> Id) =
-    new (Question ~> Id):
-      def apply[A](q: Question[A]): A = context.answer(q)
+  def reader(facts: Facts): (Fact ~> Id) =
+    new (Fact ~> Id):
+      def apply[A](q: Fact[A]): A = facts.answer(q)
 
-  private def step[A](q: Question[A], a: A): Step[Question, A] = Step(q, a)
-  private val unmuted = Vector[Step[Question, ?]](step(Muted, false))
+  private def step[A](q: Fact[A], a: A): Step[Fact, A] = Step(q, a)
+  private val unmuted = Vector[Step[Fact, ?]](step(Muted, false))
   private val preference = unmuted :+ step(InDnD, false)
 
-  val mutedPath = Path(Vector[Step[Question, ?]](step(Muted, true)), SuppressMuted)
+  val mutedPath = Path(Vector[Step[Fact, ?]](step(Muted, true)), SuppressMuted)
   val dndPath = Path(unmuted ++ Vector(step(InDnD, true), step(DnDOverride, false)), SuppressDnD)
   val everythingPath = Path(preference :+ step(Channel, Preference.Everything), SendEverything)
   val mentionPath = Path(preference ++ Vector(step(Channel, Preference.Mentions), step(Mention, true)), SendMention)
-  val paths: Vector[Path[Question, Outcome]] = Vector(mutedPath, dndPath, everythingPath, mentionPath)
+  val paths: Vector[Path[Fact, Outcome]] = Vector(mutedPath, dndPath, everythingPath, mentionPath)
 
-  type L[R] = View[Question, Option[Outcome], R]
-  type Model = Policy[Question, Outcome]
+  type L[R] = View[Fact, Option[Outcome], R]
+  type Model = Policy[Fact, Outcome]
   // These count leaves. A single missing leaf can stand for many contexts.
   case class Stats(questions: Int, covered: Int, missing: Int)
   val statistics = Algebra[L, Stats] {
@@ -70,17 +65,17 @@ object Slack:
       val xs = b.edges.map(_._2)
       Stats(1 + xs.map(_.questions).sum, xs.map(_.covered).sum, xs.map(_.missing).sum)
   }
-  val program = compose[Question, Outcome, Model](paths).toOption.get
+  val program = compose[Fact, Outcome, Model](paths).toOption.get
   type Cached = Cofree[L, Stats]
   given statsEmbed: Embed[L, Cached] = cachedEmbed(statistics)
-  val cachedProgram = compose[Question, Outcome, Cached](paths).toOption.get
+  val cachedProgram = compose[Fact, Outcome, Cached](paths).toOption.get
   val overridePath = Path(unmuted ++ Vector(step(InDnD, true), step(DnDOverride, true),
     step(Channel, Preference.Everything)), SendEverything)
 
   // First exercise. A single path suffices to see ana, cata and hylo.
   // None means a different answer was taken. Some(Nil) means success.
-  type Cursor = Option[List[Step[Question, ?]]]
-  def follow(path: Path[Question, Outcome]): Coalgebra[L, Cursor] =
+  type Cursor = Option[List[Step[Fact, ?]]]
+  def follow(path: Path[Fact, Outcome]): Coalgebra[L, Cursor] =
     Coalgebra {
       case None => Left(None)
       case Some(Nil) => Left(Some(path.result))
@@ -88,7 +83,7 @@ object Slack:
         Right(choices(head.question)(a => Option.when(a == head.answer)(tail)))
     }
 
-  def decideWith(ask: Question ~> Id): Algebra[L, Option[Outcome]] = Algebra {
+  def decideWith(ask: Fact ~> Id): Algebra[L, Option[Outcome]] = Algebra {
     case Left(result) => result
     case Right(b) =>
       val answer = ask(b.question)
@@ -113,7 +108,7 @@ object Slack:
     val additional = overridePath
     val after = insert(original, additional).toOption.get
     assert(rebuilt == 5 && after.head == Stats(6, 5, 2))
-    def child(t: Cached, s: Step[Question, ?]): Cached =
+    def child(t: Cached, s: Step[Fact, ?]): Cached =
       val b = t.tail.value.toOption.get
       b.edges.find((a, _) => Step(b.question, a) == s).get._2
     def sibling(t: Cached) = child(child(t, step(Muted, false)), step(InDnD, false))
@@ -123,7 +118,7 @@ object Slack:
     val conflict = additional.copy(result = SuppressDnD)
     assert(insert(after, conflict) == Left(Error.ConflictingOutcome))
     assert(rebuilt == 5)
-    assert(compose[Question, Outcome, Cached](paths :+ mutedPath.copy(result = SendEverything))
+    assert(compose[Fact, Outcome, Cached](paths :+ mutedPath.copy(result = SendEverything))
       == Left(Error.ConflictingOutcome))
     assert(insert(program, mutedPath).exists(_ eq program))
     val updated = insert(program, additional).toOption.get
@@ -131,13 +126,13 @@ object Slack:
     val expectedRoutes = routes(program)
     assert(expectedRoutes.toSet == paths.toSet)
     for ps <- paths.permutations do
-      val policy = compose[Question, Outcome, Model](ps).toOption.get
+      val policy = compose[Fact, Outcome, Model](ps).toOption.get
       assert(routes(policy) == expectedRoutes)
-      val cached = compose[Question, Outcome, Cached](ps).toOption.get
+      val cached = compose[Fact, Outcome, Cached](ps).toOption.get
       assert(cached.head == original.head)
     assert(insert(program, mutedPath.copy(result = SendEverything)) == Left(Error.ConflictingOutcome))
     assert(insert(program, Path(unmuted, SendEverything)) == Left(Error.PathEndsAtBranch))
-    assert(insert(program, Path(Vector[Step[Question, ?]](step(InDnD, true)), SendEverything)) == Left(Error.DifferentQuestions))
+    assert(insert(program, Path(Vector[Step[Fact, ?]](step(InDnD, true)), SendEverything)) == Left(Error.DifferentQuestions))
     assert(insert(program, mutedPath.copy(steps = mutedPath.steps :+ step(InDnD, true))) == Left(Error.PathPastLeaf))
     assert(Branch.checked(Muted, Vector(true -> 1, true -> 2)) == Left(Error.DuplicateAnswer))
     assert(Branch.checked(Muted, Vector(true -> 1)) == Left(Error.MissingAnswer))
@@ -151,14 +146,14 @@ object Slack:
             a.edges.zip(b.edges).forall { case ((_, l), (_, r)) => equivalent(l, r) }
         case _ => false)
     for n <- 0 to paths.size; subset <- paths.combinations(n); order <- subset.permutations do
-      val expected = annotate[L, Model, Stats](compose[Question, Outcome, Model](subset).toOption.get)(statistics)
-      val cached = compose[Question, Outcome, Cached](order).toOption.get
+      val expected = annotate[L, Model, Stats](compose[Fact, Outcome, Model](subset).toOption.get)(statistics)
+      val cached = compose[Fact, Outcome, Cached](order).toOption.get
       assert(equivalent(cached, expected))
     var snapshots = 0
     var missing = 0
     var stillMissing = 0
     // Independent specification, without using paths or the tree builder.
-    def decide(c: Context, withOverride: Boolean): Option[Outcome] =
+    def decide(c: Facts, withOverride: Boolean): Option[Outcome] =
       if c.muted then Some(SuppressMuted)
       else if c.dnd && !c.overrideDnD then Some(SuppressDnD)
       else if c.dnd && !withOverride then None
@@ -172,29 +167,29 @@ object Slack:
       overrideDnD <- List(false, true)
       mention <- List(false, true)
     do
-      val ctx = Context(pref, muted, dnd, overrideDnD, mention)
-      val alg = decideWith(reader(ctx))
+      val facts = Facts(pref, muted, dnd, overrideDnD, mention)
+      val alg = decideWith(reader(facts))
       val expectedOne = Option.when(!muted && dnd && !overrideDnD)(SuppressDnD)
       assert(cata(one)(alg) == expectedOne && hylo(seed)(grow)(alg) == expectedOne)
-      def agrees[X](s: Step[Question, X]): Boolean = ctx.answer(s.question) == s.answer
+      def agrees[X](s: Step[Fact, X]): Boolean = facts.answer(s.question) == s.answer
       val expected = paths.find(_.steps.forall(agrees(_)))
-      val result = run(program)(reader(ctx))
+      val result = run(program)(reader(facts))
       assert(result == Right(expected.map(_.result)))
-      assert(result == Right(decide(ctx, false)))
-      assert(evaluate[Question, Id, Cached, Option[Outcome]](original)(reader(ctx)) == result)
-      val revised = run(updated)(reader(ctx))
-      assert(revised == Right(decide(ctx, true)))
+      assert(result == Right(decide(facts, false)))
+      assert(evaluate[Fact, Id, Cached, Option[Outcome]](original)(reader(facts)) == result)
+      val revised = run(updated)(reader(facts))
+      assert(revised == Right(decide(facts, true)))
       if result == Right(None) then missing += 1
       if revised == Right(None) then stillMissing += 1
-      type Trace[X] = WriterT[Id, Vector[Step[Question, ?]], X]
-      val trace = new (Question ~> Trace):
-        def apply[X](q: Question[X]): Trace[X] =
-          val a = ctx.answer(q)
-          WriterT[Id, Vector[Step[Question, ?]], X]((Vector(Step(q, a)), a))
+      type Trace[X] = WriterT[Id, Vector[Step[Fact, ?]], X]
+      val trace = new (Fact ~> Trace):
+        def apply[X](q: Fact[X]): Trace[X] =
+          val a = facts.answer(q)
+          WriterT[Id, Vector[Step[Fact, ?]], X]((Vector(Step(q, a)), a))
       val (taken, traced) = run(program)(trace).run
       assert(traced == result)
       expected.foreach(p => assert(taken == p.steps))
-      assert(evaluate[Question, Id, Cached, Option[Outcome]](after)(reader(ctx)) == revised)
+      assert(evaluate[Fact, Id, Cached, Option[Outcome]](after)(reader(facts)) == revised)
       snapshots += 1
     assert((snapshots, missing, stillMissing) == (32, 6, 4))
     println(s"Slack: $snapshots contexts, $missing -> $stillMissing uncovered, ${original.head.missing} -> ${after.head.missing} holes.")

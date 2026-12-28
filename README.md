@@ -98,7 +98,7 @@ There's a recursive data type and a recursive function operating on it. I can se
 
 ### How much of this is Slack?
 
-Suppose, instead of returning an `Outcome`, I just wanted a `Boolean`. Or, better yet, I wanted an explanation of why I didn't get a notification. The only place in the tree where I have to make up my mind about this is `Done`.
+Look at how `decide` treats an `Outcome`. It never inspects it! The distinction between `SuppressMuted` and `SuppressDnD` is important to Slack, but all the interpreter does with either one is return it. A different set of outcomes wouldn't change the structure of the tree or the way we traverse it. Let's make that a type parameter.
 
 ```scala
 enum Decision[A]:
@@ -122,9 +122,7 @@ enum Question[A]:
   case Mention     extends Question[Boolean]
 ```
 
-The function I pass to `decide` now needs to be able to answer both sorts of questions. What I used to get from a `Question => Boolean` I now need to get from a function that works for any `X`, from `Question[X]` to `X`. That's Cats' `FunctionK`, written `Question ~> Id`.
-
-If I still want to obtain the answers from a context, I can change `answer` to have the corresponding signature.
+This changes the function that interprets a question. The old `Question => Boolean` will no longer do. Given a `Question[Preference]` I need a `Preference`, but given a `Question[Boolean]` I need a `Boolean`. My context can still answer both.
 
 ```scala
 case class Context(muted: Boolean = false, dnd: Boolean = false,
@@ -137,7 +135,11 @@ case class Context(muted: Boolean = false, dnd: Boolean = false,
     case DnDOverride => overrideDnD
     case Channel     => preference
     case Mention     => mention
+```
 
+Previously I could simply pass `ctx.answer` as a `Question => Boolean`. I now need to pass a polymorphic function with the same relationship between its input and output types as this method. A `Question[?] => Any` would lose that relationship. Cats' `FunctionK`, written `Question ~> Id`, is just what I need. I'll wrap the method in one and call it `reader`, because all it does is read from the context.
+
+```scala
 def reader(ctx: Context): Question ~> Id =
   new (Question ~> Id):
     def apply[X](q: Question[X]): X = ctx.answer(q)
@@ -155,6 +157,8 @@ def decide[A](tree: Decision[A])(ask: Question ~> Id): A = tree match
   case Decision.Ask(q, next) => decide(next(ask(q)))(ask)
 ```
 
+Given a tree, I can now call `decide(tree)(reader(ctx))`, just as I used to call `decide(notifications)(ctx.answer)`.
+
 That works nicely for `decide`. But I wanted to be able to *build* a tree first, without having to supply the user's notification settings. With `next` being a function, how do I get the subtrees for all the possible answers?
 
 In Slack's case I happen to know all the possible values of `X`. I can apply the function to each of them and keep the results.
@@ -164,7 +168,7 @@ def alternatives[R](next: Preference => R): Vector[(Preference, R)] =
   Preference.values.toVector.map(a => a -> next(a))
 ```
 
-I can do the same for a Boolean. The only thing that changes is where I get the answers from. Let's ask the person who supplied the questions. And while we're at it, what do I actually know about `Question`? It takes a type parameter.
+I can do the same for a Boolean. The only thing that changes is the set of possible answers. This is different from the `ask` function, which gives me the particular answer for one context. To build the tree I need the whole set. I don't need to know anything about the question type itself, as long as it can tell me which answers it admits. That's enough to abstract over `Question` as a type constructor `Q[_]`.
 
 ```scala
 trait AnswerSpace[Q[_]]:
@@ -188,12 +192,9 @@ sealed abstract class Branch[Q[_], R] private ():
   type X
   val question: Q[X]
   val edges: Vector[(X, R)]
-
-  def map[B](f: R => B): Branch[Q, B] =
-    Branch.make(question, edges.map((a, r) => a -> f(r)))
 ```
 
-Each branch gets to choose its own `X`. I can still look up an answer because I know that the question and the keys in *that particular table* agree on the type. I can also `map` over the children without changing the question or the labels.
+Each branch gets to choose its own `X`. I can still look up an answer because I know that the question and the keys in *that particular table* agree on the type.
 
 `choices(q)(f)` is our little `alternatives` function generalised to any such question. We enumerate the answers and apply `f` to each of them. Here's a sketch of the constructor.
 
@@ -223,26 +224,78 @@ enum DecisionTree[Q[_], A]:
   case Ask(branch: Branch[Q, DecisionTree[Q, A]])
 ```
 
-Compare this with the original `SlackTree`. We started with two recursive occurrences. We've moved them into `Branch`, which, incidentally, knows absolutely nothing about recursion. I can put a tree at the end of each edge, but I don't have to. I could put something that tells me how to build that tree instead.
-
 ### Abstract over the recursive bit
 
-There's exactly one occurrence of `DecisionTree[Q, A]` on the right hand side. Replace it with `R`. We have two cases, one of which contains an `A` and the other a `Branch[Q, R]`. I believe we have a data type for that.
+In `DecisionTree` there's still one place where we're talking about the tree itself. This is exactly the step Rob takes when he replaces the recursive type of a professor's students with a type parameter in [`ProfF`](https://github.com/tpolecat/cofree/blob/sbtb/tut/slides.html). Let's do the same thing. Instead of `Branch[Q, DecisionTree[Q, A]]` I can have a `Branch[Q, R]`.
+
+```scala
+enum DecisionF[Q[_], A, R]:
+  case Done(result: A)
+  case Ask(branch: Branch[Q, R])
+```
+
+We don't have a tree anymore. We have the description of a *single layer*. If I put a tree back in for `R`, though, I can get back the structure I started with. I'd like to say `type DecisionTree[Q[_], A] = DecisionF[Q, A, DecisionTree[Q, A]]`. Scala won't let me write a recursive type alias, but I can put the recursion in a case class, just as Rob did.
+
+```scala
+case class DecisionTree[Q[_], A](layer: DecisionF[Q, A, DecisionTree[Q, A]])
+```
+
+Look at `DecisionF` again. It's a sum of an `A` and a `Branch[Q, R]`. Do I need a new data type for that? I'll use `Either` and call this one-layer view of the tree `View`.
 
 ```scala
 type View[Q[_], A, R] = Either[A, Branch[Q, R]]
-type L[R] = View[Question, Outcome, R]
+
+case class DecisionTree[Q[_], A](layer: View[Q, A, DecisionTree[Q, A]])
 ```
 
-Now let's do something useful with `R`. Instead of supplying the entire subtree, I'll give each destination in my little flowchart a name.
+The only remaining reference to `Q` in that description of a layer is in `Branch[Q, R]`. For a fixed `Q`, a branch is a type constructor in `R`. I can abstract over that type constructor, too. Inlining `View` and replacing `[R] =>> Branch[Q, R]` with `F[_]` gives me this.
 
 ```scala
+case class DecisionTree[F[_], A](layer: Either[A, F[DecisionTree[F, A]]])
+```
+
+Hang on. If I were using Rob's `Fix`, I'd write `Fix[[R] =>> Either[A, F[R]]]`. I recognise that particular fixpoint from his talk (and from the end of Rúnar's Interpreter talk). This is the shape of `Free`! A value at a leaf, or an `F` containing more of the same structure. In our case the `F` describes a question together with its answer-labelled children.
+
+To use it, `Branch` needs a `Functor` in its recursive position. To map it, all I have to do is apply a function to the children while leaving the question and the answer labels alone. Let's add a method to `Branch`.
+
+```scala
+def map[B](f: R => B): Branch[Q, B] =
+  Branch.make(question, edges.map((a, r) => a -> f(r)))
+```
+
+I don't need my `DecisionTree` definition after all. The `Functor` for this particular `F` is just that method.
+
+```scala
+given branchFunctor[Q[_]]: Functor[[R] =>> Branch[Q, R]] with
+  def map[A, B](b: Branch[Q, A])(f: A => B): Branch[Q, B] = b.map(f)
+```
+
+And I can use Cats' `Free`.
+
+```scala
+type Tree[Q[_], A] = Free[[R] =>> Branch[Q, R], A]
+type Model = Tree[Question, Outcome]
+```
+
+`Done(a)` becomes `Free.pure(a)`, and a whole branch of subtrees becomes `Free.roll(branch)`. Conversely, `resume` on Cats' `Free` returns an `Either` of the branch and the result, in the opposite order to our `View`. In other words, we've already got the two operations for constructing and taking apart a layer of our tree.
+
+### Unfold the tree
+
+We can finally get back to the original problem. When building the Slack tree I don't need to provide entire subtrees for each question. I can give each stage of the flowchart a name and describe where to go for each answer. The type of a single layer will be `View[Question, Outcome, R]`. I'll fix the question and leaf types and leave the recursive position open, since it's going to change.
+
+```scala
+type L[R] = View[Question, Outcome, R]
+
 enum Stage:
   case Start, CheckDnD, CheckOverride
   case Finish(result: Outcome)
 
 import Stage.*
+```
 
+What do I need from a given `Stage`? An `L[Stage]` - either I'm done, or I have a question with another `Stage` for each of its answers. Droste calls that function a `Coalgebra[L, Stage]`.
+
+```scala
 val next = Coalgebra[L, Stage] {
   case Start => Right(choices(Muted)(a => if a then Finish(SuppressMuted) else CheckDnD))
   case CheckDnD => Right(choices(InDnD)(a => if a then CheckOverride else Finish(SendEverything)))
@@ -252,16 +305,17 @@ val next = Coalgebra[L, Stage] {
 }
 ```
 
-`next(Start)` gives me a question and two *destinations*. I can ask for the next layer by applying the very same function to each of those names. Which gives me the unfold I was missing.
+`next(Start)` gives me a question and two *destinations*. I can ask for the next layer by applying the very same function to each of those names. The recursive calls replace the `Stage`s with finished `Model`s, so I can put the resulting layer together with `Free`.
 
 ```scala
-def build(s: Stage): DecisionTree[Question, Outcome] =
-  next(s) match
-    case Left(a)  => DecisionTree.Done(a)
-    case Right(b) => DecisionTree.Ask(b.map(build))
+def build(s: Stage): Model = next(s) match
+  case Left(a)  => Free.pure(a)
+  case Right(b) => Free.roll[[R] =>> Branch[Question, R], Outcome](b.map(build))
 ```
 
-Now let's look at `decide` again. Suppose somebody's been kind enough to do the recursive calls for me. What's left?
+### Fold the tree
+
+Now let's look at `decide` again. I want to end up with an `Outcome`, so suppose somebody's done all the recursive calls for me. Instead of a branch of trees, I have a branch of outcomes. What's left is a function from `L[Outcome]` to `Outcome`. Droste calls that an `Algebra[L, Outcome]`.
 
 ```scala
 def select(ask: Question ~> Id): Algebra[L, Outcome] = Algebra {
@@ -274,51 +328,28 @@ def select(ask: Question ~> Id): Algebra[L, Outcome] = Algebra {
 
 The `.get` relies on the closed enums and the exhaustive table. The general evaluator checks for answers outside the declared domain.
 
-In `next`, the value at the other end of the edge was a `Stage`. By the time `select` gets it, it's an `Outcome`. All that's left is to do the recursive calls and pass the resulting layer to `select`.
-
-Since the recursive function itself doesn't care what an `Outcome` is, I can abstract over its result type, too. I've kept the input tree specific to Slack for now.
+The tree traversal itself doesn't care what the algebra returns, so I can abstract over its result type. All it does is expose one layer, recursively process the children and pass the resulting layer to the supplied algebra.
 
 ```scala
-def collapse[A](tree: DecisionTree[Question, Outcome])(alg: Algebra[L, A]): A =
-  tree match
-    case DecisionTree.Done(a) => alg(Left(a))
-    case DecisionTree.Ask(b)  => alg(Right(b.map(child => collapse(child)(alg))))
+def collapse[A](tree: Model)(alg: Algebra[L, A]): A = tree.resume.swap match
+  case Left(a)  => alg(Left(a))
+  case Right(b) => alg(Right(b.map(child => collapse(child)(alg))))
 ```
 
 There's the other half of Rúnar's trick. We got rid of the interpreter's dependency on `Context` by passing in the function answering questions. Now we've extracted the recursion from the interpreter, too. What's specific to interpreting Slack's notification decision is entirely contained in `select(ask)`.
 
-Read `build` and `collapse` side by side. In one direction I have a function of type `Stage => L[Stage]` and I supply the constructors. In the other I pattern match on those very same constructors and supply a function of type `L[A] => A`.
+### Build it, tear it down, fuse the two
 
-If I abstract over `Stage`, `L`, and the type of the finished tree, the two operations I need are
+Read `build` and `collapse` side by side. Both map over the children. In one direction I supply a function of type `Stage => L[Stage]` and a way of putting a finished layer together. In the other I supply a way of taking a layer apart and a function of type `L[A] => A`.
+
+Nothing about that recursion depends on `Stage`, `L` or the particular representation of the tree. If I abstract over them, the two operations I need are
 
 ```scala
 // ana  (S => F[S]) => (F[T] => T) => S => T
 // cata (T => F[T]) => (F[A] => A) => T => A
 ```
 
-### Hang on, do I need DecisionTree?
-
-I need to be able to put a layer together and take it apart. [Droste](https://github.com/higherkindness/droste) calls these `Embed` and `Project`. Let's call the finished tree `Model`. What would the operations look like for my tree?
-
-```scala
-// L[Model] => Model
-// Model    => Either[Outcome, Branch[Question, Model]]
-```
-
-That second signature looked awfully familiar to me. Reverse the two sides of the `Either` and you have the signature of `resume` on Cats' `Free`. In the other direction I have `Free.pure` for a leaf and `Free.roll` for a branch.
-
-```scala
-type Tree[Q[_], A] = Free[[R] =>> Branch[Q, R], A]
-type Model = Tree[Question, Outcome]
-```
-
-Which is rather amusing in light of the Interpreter pattern above. Rúnar arrives at `Free` by abstracting over the terminal value and the functor describing the nonterminal expression. We've done almost exactly the same thing with our decision tree. That functor in our case is `Branch[Q, *]` (see [slides 55-60](https://www.dropbox.com/s/9pjla37wg3imnvg/Interpreter.pdf)).
-
-There's also a rather nice interpretation of `flatMap` here. For every possible outcome, tell me what to do next. I've just grafted a tree onto each leaf. I haven't had to write a `Monad` instance for my tree. In fact, I've managed to get rid of the `DecisionTree` definition altogether!
-
-### Build it, tear it down, fuse the two
-
-Here's what those two instances look like for our Slack tree.
+Droste calls the operations `F[T] => T` and `T => F[T]` `Embed` and `Project`, respectively. For our `Free` tree we've already worked out what they have to do.
 
 ```scala
 given Project[L, Model] with
@@ -331,38 +362,30 @@ given Embed[L, Model] with
   }
 ```
 
-With them in scope, here's the experiment I wanted to do in the first place.
+Mapping over `L` means mapping over the right side of the `Either` and then over the branch's children. The stack-safe implementation uses `Traverse`, which I'll come back to. With those instances in scope, here's the experiment I wanted to do in the first place.
 
 ```scala
 val ask = reader(Context(dnd = true))
 val tree = ana[L, Stage, Model](Start)(next)
 val result = cata(tree)(select(ask))           // SuppressDnD
-
-assert(hylo(Start)(next)(select(ask)) == result)
 ```
 
-If I inline the construction of a layer immediately followed by taking it apart, I'm left with this little function. I've taken off the Droste wrappers to make the types a bit easier to read.
+What if I only care about the decision? I build a layer solely to take it apart again. If I inline the construction and subsequent projection, all that's left is the coalgebra, the algebra and the recursion between them. I've taken off the Droste wrappers to make the types a bit easier to read.
 
 ```scala
 def fused[F[_]: Functor, S, A](s: S)(grow: S => F[S])(join: F[A] => A): A =
   join(Functor[F].map(grow(s))(child => fused(child)(grow)(join)))
 ```
 
-So, yes. It works. The checks compare the original recursive function, the two passes and the fused version on all eight combinations of settings. The actual implementation uses `Eval` for stack safety.
-
-Now that the interpretation is a separate function, there's nothing stopping me from doing something else with the tree. If I want to know how many questions it contains, I just supply a different algebra.
+There's my `hylo`! I don't even need to say what kind of tree I would have constructed.
 
 ```scala
-val count = Algebra[L, Int] {
-  case Left(_) => 0
-  case Right(b) => 1 + b.edges.map(_._2).sum
-}
-
-val questions = cata(tree)(count)             // 3
-assert(hylo(Start)(next)(count) == questions)
+assert(hylo(Start)(next)(select(ask)) == result)
 ```
 
-There's a catch with the original decision, though. Suppose I've muted the channel. How many questions does the original `decide` ask? One. How many times does the fused version call `ask`?
+So, yes. It works. The checks compare the original recursive function, the two passes and the fused version on all eight combinations of settings. The actual implementation uses `Eval` for stack safety.
+
+There's a catch, though. Suppose I've muted the channel. How many questions does the original `decide` ask? One. How many times does the fused version call `ask`?
 
 Three.
 
@@ -370,7 +393,7 @@ In this strict fold the children have already been evaluated by the time `select
 
 ## Is your character a musician?
 
-Some time later I was trying to explain to my son how [Akinator](https://akinator.com/) works. You think of a character and the genie asks you questions until, somewhat annoyingly, it guesses who you're thinking of.
+The reason I got back to that old Slack problem in the first place is somewhat unexpected. I was trying to explain to my son how [Akinator](https://akinator.com/) works. You think of a character and the genie asks you questions until, somewhat annoyingly, it guesses who you're thinking of.
 
 I had a go at implementing something like it in Scala. I wasn't thinking about Slack or recursion schemes at all. I was mostly curious how the genie knows which question to ask next.
 
@@ -471,7 +494,7 @@ val console = new (Question ~> IO):
     case Question.Observe(attr) => ask(attr)
 ```
 
-What happens to my nice little `hylo` when there's an `IO` involved?
+`select` was a function from `L[Outcome]` to `Outcome`. If I try to write the same interpreter for the game, it can't give me a `Guess` without asking a question. It gives me an `IO[Guess]`. What happens to my nice little `hylo` when there's an `IO` involved?
 
 ```scala
 // step  : S => M[F[S]]
@@ -479,7 +502,12 @@ What happens to my nice little `hylo` when there's an `IO` involved?
 // hyloM : S => M[A]
 ```
 
-Enter `hyloM`. The implementation of our pure operations actually uses this with `Eval` to trampoline the recursion. There's a detail here I managed to gloss over in the definition of `fused`. In order to pass the results to `join`, I now have to get from `F[M[A]]` to `M[F[A]]`. Hence the `Traverse`.
+Enter `hyloM`. The implementation of our pure operations actually uses this with `Eval` to trampoline the recursion. There's a detail here I managed to gloss over in the definition of `fused`. In order to pass the results to `join`, I now have to get from `F[M[A]]` to `M[F[A]]`. Hence the `Traverse`. The final implementation replaces our earlier `Functor` for `Branch` with a `Traverse` that traverses the vector of children, keeping the labels. For the whole layer, we compose it with the one for `Either`.
+
+```scala
+given viewTraverse[Q[_], A]: Traverse[[R] =>> View[Q, A, R]] =
+  Traverse[[R] =>> Either[A, R]].compose[[R] =>> Branch[Q, R]]
+```
 
 Suppose I keep all three children and ask the question in the algebra, much like I did in `select`. To get to the point where I can ask “Is your character a musician?”, `hyloM` with `IO` has to sequence the three child games. I'll be asking my son the follow-up questions before he's had a chance to answer the first one!
 
@@ -494,9 +522,9 @@ val chooseOne = Algebra[L, IO[Guess]] {
 }
 ```
 
-I can pass `next` and `chooseOne` to the very same `hylo` I used for Slack. Now I'm constructing three actions and executing only the one he picks. That works. With an eager coalgebra I'd still have to construct every possible game state up front. For six characters I can live with that. For six million I'd be tempted to go and do something else. The [Haskell version](haskell/src/Guessing.hs) gets away with exactly this trick thanks to laziness.
+I can pass `next` and `chooseOne` to the very same `hylo` I used for Slack. Now only the action selected by his answer gets executed. With an eager coalgebra I'd still have to construct the actions for every possible game state up front. For six attributes I can live with that. With dozens of attributes the number of hypothetical games I'd have to construct can grow exponentially. The [Haskell version](haskell/src/Guessing.hs) gets away with exactly this trick thanks to laziness.
 
-I could just ask the question in the step, as in `playDirect` above, and return a single next state. In fact, if I only wanted to play the game, that would do nicely. But I also want to be able to inspect it afterwards, including the bits we didn't play.
+I could just ask the question in the step, as in `playDirect` above, and return a single next state. If I only wanted to play the game, that would do nicely. The reason I started modelling the thing as a tree, though, was that I'd like to see what questions the genie could ask for different answers - for example, to replay a known sequence of answers in a test, or inspect what would happen if my son had answered differently. I want to be able to do that without generating the entire tree every time I play.
 
 ### Two uses for Free
 
@@ -507,7 +535,7 @@ def observe(attr: Attribute): Free[Question, Answer] =
   Free.liftF[Question, Answer](Question.Observe(attr))
 ```
 
-In `playDirect` I asked for an `IO[Answer]`. What if the act of asking were represented by a `Free[Question, Answer]` instead? I can still describe how an answer produces the next game. Add the decision to stop and I get the following.
+In `playDirect` I asked for an `IO[Answer]`. If the act of asking is a `Free[Question, Answer]` instead, I can describe how the answer produces the next game without obtaining it yet. Each step either gives me another game to play or a final guess.
 
 ```scala
 type Program[R] = Free[Question, R]
@@ -517,11 +545,10 @@ def step(game: Game): Program[Either[Game, Guess]] =
   else Information.best(game.remaining)(game.informationGain) match
     case None => Free.pure(Right(game.best))
     case Some((attr, _)) =>
-      Free.liftF[Question, Answer](Question.Observe(attr))
-        .map(a => Left(game.update(attr, a)))
+      observe(attr).map(a => Left(game.update(attr, a)))
 ```
 
-The type I ended up with is `Game => Program[Either[Game, Guess]]`. There's only one recursive position per answer and there's nothing to combine on the way back up. I'll spare you my attempts at spelling `tailRecM` using recursion schemes.
+The type I ended up with is `Game => Program[Either[Game, Guess]]`. There's only one recursive position per answer, and there's nothing to combine on the way back up. In this representation the recursion I need is already a method on `Monad` - `tailRecM`.
 
 ```scala
 val program = Free.defer[Question, Guess](Monad[Program].tailRecM(initial)(step))
@@ -536,7 +563,7 @@ Try answering yes three times. Musician, male, metal. James Hetfield, with 98.97
 
 ### Where did my tree go?
 
-I'd still like to inspect the game. How many ways are there to end up with a guess? What was rather useful about the Slack questions was that I could enumerate the answers. I didn't need that ability to *play*.
+I can now play the game with a real person or with a simulated character, just by changing the interpreter. But how do I inspect its other possible continuations, or test that every route to a guess stops without repeating a question? What was rather useful about the Slack questions was that I could enumerate the answers. I didn't need that ability to *play*.
 
 ```scala
 // Describe a conversation
@@ -606,30 +633,59 @@ val dndPath = Path(Vector[Step[Question, ?]](
 ), SuppressDnD)
 ```
 
-As an exercise, try unfolding that one path into a tree. What do you use for a seed? I used an `Option[List[Step[Question, ?]]]`. `Some(Nil)` means I matched the entire path. `None` means I took a wrong turn somewhere.
-
-### How much of the diagram have I drawn?
-
-I can count the questions, the covered leaves and the holes with a single fold. The result is a `Stats(questions, covered, missing)`. Now suppose I want to display those numbers next to *each* question. I could do a fold of the whole tree, then a fold of the left subtree, then a fold of the right subtree...
-
-Or I could keep the answers I just threw away.
+I know how to build the tree for one path already. Its seed is the remaining steps, if I'm still on that path. `Some(Nil)` means I matched the entire path. `None` means I took a wrong turn somewhere, and the answer on that branch is unspecified.
 
 ```scala
 type L[R] = View[Question, Option[Outcome], R]
+type Cursor = Option[List[Step[Question, ?]]]
 
+def follow(path: Path[Question, Outcome]): Coalgebra[L, Cursor] =
+  Coalgebra {
+    case None => Left(None)
+    case Some(Nil) => Left(Some(path.result))
+    case Some(head :: tail) =>
+      Right(choices(head.question)(a => Option.when(a == head.answer)(tail)))
+  }
+
+val onePath = ana[L, Cursor, Model](Some(dndPath.steps.toList))(follow(dndPath))
+```
+
+For more than one path, I'd like to start at an uncovered leaf and insert the paths one by one. If two paths share a prefix, I need to follow the existing questions until I get to the place where they diverge, rather than build and merge a fresh tree every time. If I reach an existing outcome, I must check that it agrees with the new path.
+
+### How much of the diagram have I drawn?
+
+As I add paths, I want to see what's still unspecified. There are two sorts of leaves now, covered ones and holes. I already know how to consume the tree; I just need another algebra. I'll count the question nodes as well, so I can see how much of the policy I've built.
+
+```scala
+case class Stats(questions: Int, covered: Int, missing: Int)
+
+val statistics = Algebra[L, Stats] {
+  case Left(Some(_)) => Stats(0, 1, 0)
+  case Left(None)    => Stats(0, 0, 1)
+  case Right(b) =>
+    val xs = b.edges.map(_._2)
+    Stats(1 + xs.map(_.questions).sum, xs.map(_.covered).sum, xs.map(_.missing).sum)
+}
+
+val stats = cata(onePath)(statistics) // Stats(3, 1, 3)
+```
+
+When I'm extending a policy, a total is only so useful. I'd like to know which branches still have holes, without calculating the same stats again for every subtree. On the way back up through the fold I've already computed those stats. Rather than throw them away, I can keep them with the corresponding layer.
+
+```scala
 case class Counted(stats: Stats, children: L[Counted])
 
 def rollCounted(layer: L[Counted]): Counted =
   Counted(statistics(layer.map(_.map(_.stats))), layer)
 ```
 
-All I know about `Stats` is how to produce one from an `L[Stats]`. And all I need from `L` is a `map`. Let's do the same exercise again.
+This looks familiar, too. The recursion is showing up in `L[Counted]`, and I never use anything specific about `Stats` or `L` in the act of keeping the annotation. I only need an algebra and a way to map over the children. Abstracting over those two types gives me
 
 ```scala
 case class Annotated[F[_], M](head: M, tail: F[Annotated[F, M]])
 ```
 
-Put an `Eval` around `tail` and I've just written Cats' `Cofree`. Which is handy, as it's in the same import as `Free`.
+Unlike `Free`, where the `A` is only at a leaf, this has an `M` at every node. With an `Eval` around `tail` it's Cats' `Cofree`.
 
 ```scala
 def annotateLayer[F[_]: Functor, M](
@@ -638,9 +694,20 @@ def annotateLayer[F[_]: Functor, M](
   Algebra(layer => Cofree(alg(layer.map(_.head)), Eval.now(layer)))
 ```
 
-`annotateLayer(statistics)` has precisely the type of algebra I need to put together a layer of the annotated tree. That's an `Embed`. To take a layer apart, I can just ask for `tail.value`. That's a `Project`. Use the same summary algebra throughout, as the type of the annotation alone doesn't tell me what I counted.
+`annotateLayer(statistics)` has precisely the type of algebra I need to put together a layer of the annotated tree. That's an `Embed`. To take a layer apart, I can just ask for `tail.value`. That's a `Project`.
 
-Let's add the missing override path for someone who wants every message. I'd like to keep the entire DnD-off subtree, complete with its annotations. And if I accidentally add the same path twice, I'd like the second insertion to hand me back the very same root.
+```scala
+def cachedEmbed[F[_]: Functor, M](alg: Algebra[F, M]): Embed[F, Cofree[F, M]] =
+  new Embed[F, Cofree[F, M]]:
+    def algebra = annotateLayer(alg)
+
+given cachedProject[F[_], M]: Project[F, Cofree[F, M]] with
+  def coalgebra = Coalgebra(_.tail.value)
+```
+
+Use the same summary algebra throughout, as the type of the annotation alone doesn't tell me what I counted.
+
+Let's return to inserting paths. Suppose I add the missing override path for someone who wants every message. I shouldn't have to rebuild and recount the DnD-off subtree, since none of its decisions have changed. And if I accidentally add the same path twice, I shouldn't have to rebuild anything. I'd like the same insertion logic to work whether my tree is plain `Free` or annotated `Cofree`: I know how to take apart and put together a layer of both.
 
 What would I actually do at the first fork? I want to leave the yes branch of `Muted` alone and continue down the no branch with the rest of my path. `insert` marks the children like this, once it's checked the question and the answer.
 
@@ -650,7 +717,7 @@ val marked = b.mapWithAnswer { (a, child) =>
 }
 ```
 
-The old child stays put. Next to it I put the remaining work, if any. At a leaf I can either keep what I've got, install a new leaf or report a conflict. The comparison here assumes that equal questions have the same answer type, which holds for these enums. See [the Haskell version](haskell/src/Decisions.hs) for a way of asking for evidence of that.
+The old child stays put. Next to it I put the remaining work, if any. If I get to an uncovered leaf with questions still remaining, I'll introduce a new fork; if the path is finished, I can install its outcome. If it's already covered, I can either keep what I've got or report a conflict. The comparison here assumes that equal questions have the same answer type, which holds for these enums. See [the Haskell version](haskell/src/Decisions.hs) for a way of asking for evidence of that.
 
 I spent some time looking for a recursion scheme that would let me do this. Then I looked at the type of the edit.
 
@@ -692,6 +759,7 @@ One subtlety. If I supply a different layer to `Descend` and none of the childre
 
 ```scala
 type Cached = Cofree[L, Stats]
+given statsEmbed: Embed[L, Cached] = cachedEmbed(statistics)
 
 val plain  = compose[Question, Outcome, Model](paths)
 val cached = compose[Question, Outcome, Cached](paths)
@@ -713,9 +781,51 @@ These are ordered paths. Insertion order can vary, but two paths that share a pr
 
 What started out as modelling Slack's notifications turned into a way of modelling another problem entirely. I wanted to try a third one. Would Zainab's [Titanic example](https://github.com/zainab-ali/titanic) fit?
 
-This time I don't know the paths. I have a bunch of passengers and I know who survived. The seed is a set of labelled rows, the remaining features and a fallback prediction. Pick a feature, partition the rows by answer and remove that feature. A pure group, or a group with no useful split, becomes a leaf.
+This time I don't know the paths. I have a bunch of passengers and I know who survived. I'd like to learn a tree from those examples that will predict the outcome for a passenger it hasn't seen before.
 
-The information gain function from the guessing game works unchanged. In one case the joint distribution is over characters and possible answers, weighted by the current posterior. In the other it's over survival labels and observed answers, obtained by counting rows.
+As with Slack, a question says what kind of answer to expect. For example, the ticket-class question has three possible answers. The outcome of the tree is a prediction with the training counts that led to it. Here's just the ticket-class portion of the domain; I've omitted the other passenger fields and feature questions.
+
+```scala
+enum Ticket:
+  case First, Second, Third
+
+enum Label:
+  case Survived, Died
+
+enum Question[A]:
+  case TicketClass extends Question[Ticket]
+  // Other questions include gender, age bracket, family size, cabin and port.
+
+case class Counts(survived: Int, died: Int):
+  def size = survived + died
+  def majority: Label = if survived > died then Label.Survived else Label.Died
+  def errors = math.min(survived, died)
+
+case class Example(passenger: Passenger, label: Label)
+case class Prediction(label: Label, counts: Counts)
+
+type Model = Tree[Question, Prediction]
+type L[R] = View[Question, Prediction, R]
+```
+
+`Passenger.answer` supplies the corresponding feature, and `AnswerSpace[Question]` supplies its possible values. The choices in the tree aren't known in advance, though. The seed is a set of labelled rows, the remaining features and a fallback prediction.
+
+```scala
+case class Training(rows: Vector[Example], remaining: Vector[Question[?]], fallback: Label)
+```
+
+The information gain function from the guessing game works unchanged. In one case the joint distribution is over characters and possible answers, weighted by the current posterior. In the other it's over survival labels and observed answers, obtained by counting rows. Pick the most informative feature, partition the rows by answer and remove that feature. A pure group, or a group with no useful split, becomes a leaf.
+
+I'll keep the features in a vector called `questions` and use two little functions to get the training statistics.
+
+```scala
+def counts(rows: Vector[Example]): Counts =
+  val yes = rows.count(_.label == Label.Survived)
+  Counts(yes, rows.size - yes)
+
+def gain[X](rows: Vector[Example], q: Question[X]): Double =
+  Information.gain(Distribution.checked(rows.map(e => (e.label, e.passenger.answer(q)) -> 1.0)))
+```
 
 Here's the bit of the coalgebra that does the splitting. Once I've chosen, say, the ticket class, I need a training set for each of First, Second and Third, even if nobody in the current sample travelled third class.
 
@@ -726,25 +836,66 @@ private def split[X](q: Question[X], state: Training, fallback: Label): L[Traini
   Right(choices(q)(a => Training(groups.getOrElse(a, Vector.empty), next, fallback)))
 ```
 
-There's our old friend `choices`. In Slack I put the name of the next stage against each answer. Here I put a smaller training problem. Which means I already know how to write `train`.
+There's our old friend `choices`. In Slack I put the name of the next stage against each answer. Here I put a smaller training problem. All that's left for the coalgebra is the rule for picking the next question or deciding to stop.
+
+```scala
+val strategy = Coalgebra[L, Training] { state =>
+  val c = counts(state.rows)
+  val end = Left(Prediction(if c.size == 0 then state.fallback else c.majority, c))
+  if c.errors == 0 then end
+  else Information.best(state.remaining)(q => gain(state.rows, q)) match
+    case Some((q, improvement)) if improvement > 1e-12 => split(q, state, c.majority)
+    case _ => end
+}
+
+val greedy = ana[L, Training, Model](Training(training, questions, counts(training).majority))(strategy)
+```
+
+To make a prediction, I can use the same single-path evaluator from Slack, with `reader(passenger): Question ~> Id` reading the passenger's features instead of notification settings. I now have a classifier. The tree I get from my training set has 89 leaves.
+
+### A smaller tree
+
+The trouble with greedily splitting until I can't find a useful feature is that the tree can fit the peculiarities of the training sample. I'd like to see whether a smaller tree predicts unseen passengers at least as well. That means removing questions from the tree while leaving the rest alone.
+
+For each split I can calculate the extra training errors I'd make by replacing the whole subtree with a majority prediction, divided by the number of leaves I'd remove. This is the cost of pruning that split per removed leaf. I need the total counts, the number of leaves and errors under each node to compute its cost. I also want the smallest pruning cost anywhere in a subtree, so that when I look at a node I know whether I need to visit it at all.
+
+```scala
+case class Cost(counts: Counts, leaves: Int, risk: Int, alpha: Double, minAlpha: Double)
+
+val summarize = Algebra[L, Cost] {
+  case Left(prediction) => leafCost(prediction.counts)
+  case Right(b) => forkCost(b.edges.map(_._2))
+}
+```
+
+Here `leafCost` gives me one leaf and its minority count as the number of errors (a leaf itself can't be pruned). `forkCost` sums the children's counts, leaves and errors, computes `alpha = (counts.errors - risk).toDouble / (leaves - 1)`, and sets `minAlpha` to the minimum of it and the children's minima.
+
+That's another annotation, like the coverage statistics in Slack. To annotate an existing tree, all I need is the fold with the embedding we wrote earlier.
+
+```scala
+def annotate[F[_]: Traverse, T, M](tree: T)(alg: Algebra[F, M])
+    (using Project[F, T]): Cofree[F, M] =
+  cata(tree)(annotateLayer(alg))
+```
+
+I can first construct the plain classifier and annotate it with `summarize`. But every time I train a classifier for pruning I'm going to do this. The only thing that needs to change about the unfold is what I do when I put a layer together. So I'll abstract over its embedding, rather than write a second training function.
 
 ```scala
 def train[T](rows: Vector[Example], features: Vector[Question[?]] = questions)
     (using Embed[L, T]): T =
   require(rows.nonEmpty)
   ana[L, Training, T](Training(rows, features, counts(rows).majority))(strategy)
-```
 
-Pick `Model` for `T` and I get a classifier. Pick `Cofree[L, Cost]` and I get a classifier annotated with the costs needed for pruning. The first line below builds a tree and folds it. In the second, `ana` uses `annotateLayer(summarize)` as its embedding, so the `hylo` underneath computes each annotation as it builds the node.
+type Annotated = Cofree[L, Cost]
+given costEmbed: Embed[L, Annotated] = cachedEmbed(summarize)
 
-```scala
 val twoPass = annotate[L, Model, Cost](train[Model](training))(summarize)
 val fused   = train[Annotated](training)
 ```
 
-The tests compare every node. The two trees could easily agree on the total number of mistakes and disagree on who survived.
+The first line builds a tree and folds it. In the second, `ana` uses the annotated embedding from Slack, so the `hylo` underneath computes each cost as it builds the node. The tests compare every node.
 
-For each candidate split I can calculate the extra training errors I'd make by replacing the whole subtree with a majority prediction, divided by the number of leaves I'd remove. I cache the smallest such value under each node. On each pass I prune all the weakest links using the old costs, then recompute costs at the affected ancestors.
+On each pass I prune all the splits with the weakest cost, using the old costs, then recompute costs at the affected ancestors.
 
 Which leaves me with three possibilities. The subtree contains no candidate, the current node is a candidate, or I have to go looking for candidates in its children.
 
@@ -806,4 +957,4 @@ scala-cli run . -- --bonus      # four more recursion schemes
 
 ---
 
-**Still here?** [The bonus chapter](bonus/README.md) takes the same examples apart with `para`, `zygo`, `apo` and Elgot. There's also a [Haskell version](haskell/README.md) if you'd like to see which bits disappear when the language is lazy.
+**Still here?** [The bonus chapter](bonus/README.md) compares alternative ways of doing the same pruning edit and shows how to compute a path-length statistic without enumerating the paths. There's also a [Haskell version](haskell/README.md) if you'd like to see which bits disappear when the language is lazy.

@@ -1,0 +1,7 @@
+.bsp/
+.scala-build/
+.metals/
+.bloop/
+.idea/
+dist-newstyle/
+.DS_Store

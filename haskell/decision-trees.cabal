@@ -1,0 +1,14 @@
+cabal-version: 3.0
+name: decision-trees
+version: 0.1.0.0
+build-type: Simple
+extra-source-files: README.md, titanic-features.csv, split.txt
+
+executable decisions
+  main-is: Main.hs
+  hs-source-dirs: src
+  other-modules: Decisions, Information, Slack, Guessing, Titanic
+  default-language: GHC2021
+  default-extensions: GADTs, LambdaCase, TypeFamilies
+  ghc-options: -Wall -rtsopts
+  build-depends: base >=4.16 && <5, containers, free >=5.1 && <6, recursion-schemes >=5.2.3 && <5.3

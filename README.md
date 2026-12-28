@@ -360,6 +360,34 @@ assert(hylo(Start)(next)(select(ask)) == result)
 
 Same answer as `choose`, `foldMap` on the program and the fold over its tabulated tree, on all 32 combinations of facts. The checks also compare the paths of the tabulated tree with those of the tree constructed by `ana`. I've gone from a policy written directly as a tree to a description of how to build it, and from a recursive interpreter to a description of what a layer means. `hylo` combines those two descriptions.
 
+### Why didn't I get a notification?
+
+I've deliberately made the outcome just a Boolean. What if I want to know *why* a message didn't get through? I can keep the same tree and supply another algebra. What I need in this case is the path I took through the diagram, together with the outcome.
+
+```scala
+final case class Step[Q[_], X](question: Q[X], answer: X)
+final case class Path[Q[_], A](steps: Vector[Step[Q, ?]], result: A)
+```
+
+A step keeps a question paired with its correctly typed answer. At a leaf, the remaining path is empty. At a question, select the child's explanation and prepend the step that got me there.
+
+```scala
+def explain(ask: Fact ~> Id): Algebra[L, Path[Fact, Boolean]] = Algebra {
+  case Left(result) => Path(Vector.empty, result)
+  case Right(b) =>
+    val answer = ask(b.question)
+    val child = b.edges.find(_._1 == answer).get._2
+    child.copy(steps = Step(b.question, answer) +: child.steps)
+}
+
+val explanation = cata(tree)(explain(ask))
+// Path(Vector(Step(Muted,false), Step(InDnD,true), Step(DnDOverride,false)), false)
+
+assert(hylo(Start)(next)(explain(ask)) == explanation)
+```
+
+There's my answer - DnD was on and there was no override. Same tree, same recursion, different algebra. No need to encode the suppression reason in the leaf.
+
 There is one semantic distinction worth keeping in mind. `choose` asks the questions along a single path. The fold selects an outcome from a layer whose children have already been interpreted. For Slack that makes no difference - the facts are already known. Would it still be true if I had to ask a person?
 
 ## Is your character a musician?
@@ -568,12 +596,9 @@ type Policy[Q[_], A] = Tree[Q, Option[A]]
 type Model = Policy[Fact, Boolean]
 ```
 
-Here's how I can describe the DnD path. Just as in `Branch`, the question and the answer have to agree on `X`. I'm quite happy to forget what `X` was once I've paired them up.
+Remember the path we got from `explain`? Rather than use a path as the *result* of the fold, let's use it as input to the construction of a tree. Here's the DnD path written down.
 
 ```scala
-final case class Step[Q[_], X](question: Q[X], answer: X)
-final case class Path[Q[_], A](steps: Vector[Step[Q, ?]], result: A)
-
 val dndPath = Path(Vector[Step[Fact, ?]](
   Step(Muted, false), Step(InDnD, true), Step(DnDOverride, false)
 ), false)

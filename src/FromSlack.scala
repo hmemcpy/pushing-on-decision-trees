@@ -1,4 +1,5 @@
 import cats.{Id, ~>}
+import cats.data.WriterT
 import cats.free.Free
 import higherkindness.droste.{Algebra, Coalgebra}
 import Decisions.*, Decisions.given
@@ -68,6 +69,14 @@ object FromSlack:
       b.edges.find(_._1 == answer).get._2
   }
 
+  def explain(ask: Fact ~> Id): Algebra[L, Path[Fact, Boolean]] = Algebra {
+    case Left(result) => Path(Vector.empty, result)
+    case Right(b) =>
+      val answer = ask(b.question)
+      val child = b.edges.find(_._1 == answer).get._2
+      child.copy(steps = Step(b.question, answer) +: child.steps)
+  }
+
   def check(): Unit =
     val tree = ana[L, Stage, Model](Start)(next)
     val explicit = tabulate(program)
@@ -90,4 +99,17 @@ object FromSlack:
       assert(cata(tree)(alg) == expected)
       assert(hylo(Start)(next)(alg) == expected)
       assert(run(tree)(ask) == Right(expected))
-    println("Slack warm-up: direct recursion, Free, tabulation, ana + cata, hylo and a single-path walk agree on all 32 inputs.")
+
+      // Obtain the selected path independently by interpreting the Free program.
+      type Trace[A] = WriterT[Id, Vector[Step[Fact, ?]], A]
+      val trace = new (Fact ~> Trace):
+        def apply[A](q: Fact[A]): Trace[A] =
+          val a = ask(q)
+          WriterT[Id, Vector[Step[Fact, ?]], A]((Vector(Step(q, a)), a))
+      val (steps, decision) = program.foldMap(trace).run
+      val explanation = Path(steps, decision)
+      assert(explanation.result == expected)
+      assert(cata(tree)(explain(ask)) == explanation)
+      assert(cata(explicit)(explain(ask)) == explanation)
+      assert(hylo(Start)(next)(explain(ask)) == explanation)
+    println("Slack warm-up: direct recursion, Free, tabulation, ana + cata, hylo and a single-path walk agree on all 32 inputs; explanations match the recorded paths.")

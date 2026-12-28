@@ -31,16 +31,17 @@ Here's the diagram that started it all. I originally spotted it, of all places, 
 
 [![Slack’s flowchart for deciding whether to notify a user about a message, including muted channels, thread subscriptions, Do Not Disturb and notification preferences](https://d34u8crftukxnk.cloudfront.net/slackpress/prod/sites/7/0_PV_09olld6K1l8jQ.png)](https://d34u8crftukxnk.cloudfront.net/slackpress/prod/sites/7/0_PV_09olld6K1l8jQ.png)
 
-Let's carve out a manageable slice of this flowchart. Follow the arrows for a top-level message in a channel where I only want mentions: if the channel isn't muted, I'm not in Do Not Disturb, and the message mentions me, I get a notification.
+Let's carve out a manageable slice of this flowchart. Follow the arrows for a top-level message in a channel where I only want mentions: if the channel isn't muted and I'm not in Do Not Disturb, I get a notification when it's a direct message or when the message mentions me.
 
-Ignoring the thread and device checks, here are four paths we'll start with:
+Ignoring the thread and device checks, here are five paths we'll start with:
 
-| Muted | DnD | Override | Channel preference | Mentioned | Notify? |
-|---|---|---|---|---|---|
-| No | No | – | Mentions | Yes | Yes |
-| No | No | – | Everything | – | Yes |
-| Yes | – | – | – | – | No |
-| No | Yes | No | – | – | No |
+| Muted | DnD | Override | Channel preference | Direct message | Mentioned | Notify? |
+|---|---|---|---|---|---|---|
+| No | No | – | Mentions | Yes | – | Yes |
+| No | No | – | Mentions | No | Yes | Yes |
+| No | No | – | Everything | – | – | Yes |
+| Yes | – | – | – | – | – | No |
+| No | Yes | No | – | – | – | No |
 
 Look at the questions along the way. Most of them are simple yes/no checks, except "What are the user's notification preferences for this channel?", which returns a `Preference` instead of a `Boolean`. Let's call each question a `Fact[A]`, where `A` is the type of answer we expect back. The only final outcome we care about right now is a `Boolean`: notify or don't.
 
@@ -49,11 +50,12 @@ enum Preference:
   case Everything, Mentions
 
 enum Fact[A]:
-  case Muted       extends Fact[Boolean]
-  case InDnD       extends Fact[Boolean]
-  case DnDOverride extends Fact[Boolean]
-  case Channel     extends Fact[Preference]
-  case Mention     extends Fact[Boolean]
+  case Muted         extends Fact[Boolean]
+  case InDnD         extends Fact[Boolean]
+  case DnDOverride   extends Fact[Boolean]
+  case Channel       extends Fact[Preference]
+  case DirectMessage extends Fact[Boolean]
+  case Mention       extends Fact[Boolean]
 
 import Fact.*
 ```
@@ -66,14 +68,16 @@ case class Facts(
     muted: Boolean = false,
     dnd: Boolean = false,
     overrideDnD: Boolean = false,
+    directMessage: Boolean = false,
     mention: Boolean = false
 ):
   def answer[A](q: Fact[A]): A = q match
-    case Muted       => muted
-    case InDnD       => dnd
-    case DnDOverride => overrideDnD
-    case Channel     => preference
-    case Mention     => mention
+    case Muted         => muted
+    case InDnD         => dnd
+    case DnDOverride   => overrideDnD
+    case Channel       => preference
+    case DirectMessage => directMessage
+    case Mention       => mention
 ```
 
 Now for the tree itself. At the end of every arrow sits another tree. To know which arrow to follow, we ask a `Fact[A]` and hand its answer to a continuation function that gives us the next subtree.
@@ -86,13 +90,15 @@ enum Tree:
 import Tree.*
 ```
 
-Let's encode our decisions. We'll also fill in the two cases outside our four-row table with their natural behavior - a DnD override still falls through to channel preferences, and a mentions-only channel drops a message that doesn't mention me.
+Let's encode our decisions. We'll also fill in the two cases outside our five-row table with their natural behavior - a DnD override still falls through to channel preferences, and a mentions-only channel drops a non-DM message that doesn't mention me.
 
 ```scala
 val preferences = Node(Channel, {
   case Preference.Everything => Leaf(true)
   case Preference.Mentions =>
-    Node(Mention, mentioned => Leaf(mentioned))
+    Node(DirectMessage, dm =>
+      if dm then Leaf(true)
+      else Node(Mention, mentioned => Leaf(mentioned)))
 })
 
 val notifications = Node(Muted, muted =>
@@ -323,7 +329,7 @@ No `IO`, no mocking stdin, no waiting on a human. Just a pure value and a differ
 
 Okay - we know the exact questions that led the genie to James Hetfield. Now what if we ask a different question: what would the genie have asked if I had answered *no* to the second question?
 
-Here's where our current representation hits a wall. A `Writer` transcript only shows us *one* path through the tree. What we want now is to inspect *all* paths - and back in Slack, we want to assemble a tree out of the four rows we started with. To do either of those, we need to see the children waiting at each fork. Right now, `Node` hides them behind a function `X => Tree[Q, A]`, which only reveals a child *after* you supply an answer.
+Here's where our current representation hits a wall. A `Writer` transcript only shows us *one* path through the tree. What we want now is to inspect *all* paths - and back in Slack, we want to assemble a tree out of the five rows we started with. To do either of those, we need to see the children waiting at each fork. Right now, `Node` hides them behind a function `X => Tree[Q, A]`, which only reveals a child *after* you supply an answer.
 
 Let's go back to `Tree[Q, A]` and push on it. To inspect or unfold a tree one layer at a time, we need to describe a single layer without supplying the rest of the tree. Just like Rob does with [`ProfF`](https://github.com/tpolecat/cofree/blob/sbtb/tut/slides.html), let's pull out the recursive position as a type parameter `R`:
 
@@ -356,11 +362,12 @@ trait AnswerSpace[Q[_]]:
 
 given AnswerSpace[Fact] with
   def values[X](q: Fact[X]): Vector[X] = q match
-    case Muted       => Vector(true, false)
-    case InDnD       => Vector(true, false)
-    case DnDOverride => Vector(true, false)
-    case Channel     => Preference.values.toVector
-    case Mention     => Vector(true, false)
+    case Muted         => Vector(true, false)
+    case InDnD         => Vector(true, false)
+    case DnDOverride   => Vector(true, false)
+    case Channel       => Preference.values.toVector
+    case DirectMessage => Vector(true, false)
+    case Mention       => Vector(true, false)
 
 given AnswerSpace[Question] with
   def values[A](q: Question[A]): Vector[A] = q match
@@ -444,7 +451,7 @@ Let's give every box in the flowchart a name (`Stage`). A single layer of our tr
 type L[R] = View[Fact, Boolean, R]
 
 enum Stage:
-  case Start, CheckDnD, CheckOverride, CheckChannel, CheckMention
+  case Start, CheckDnD, CheckOverride, CheckChannel, CheckDirectMessage, CheckMention
   case Finish(result: Boolean)
 
 import Stage.*
@@ -459,8 +466,9 @@ val next = Coalgebra[L, Stage] {
   case CheckOverride => Right(choices(DnDOverride)(a => if a then CheckChannel else Finish(false)))
   case CheckChannel => Right(choices(Channel) {
     case Preference.Everything => Finish(true)
-    case Preference.Mentions => CheckMention
+    case Preference.Mentions => CheckDirectMessage
   })
+  case CheckDirectMessage => Right(choices(DirectMessage)(a => if a then Finish(true) else CheckMention))
   case CheckMention => Right(choices(Mention)(a => Finish(a)))
   case Finish(result) => Left(result)
 }
@@ -543,7 +551,7 @@ There's our `hylo`! We don't even have to choose a tree type anymore.
 assert(hylo(Start)(next)(select(readFacts)) == result)
 ```
 
-The checks test all 32 combinations of facts, verify that `ana` and `tabulate` produce the exact same set of paths, and confirm that the path logged by `Writer` matches the one selected by the facts.
+The checks test all 64 combinations of facts, verify that `ana` and `tabulate` produce the exact same set of paths, and confirm that the path logged by `Writer` matches the one selected by the facts.
 
 ### What about asking my son?
 
@@ -595,11 +603,11 @@ Now `hylo(initial)(next)(chooseOne)` assembles a single `IO` action that asks th
 
 ## One more path
 
-Let's head back to Slack. So far we assumed we already had the entire flowchart written down. What if we *don't* - what if we only have the four rows from our table at the start, and want to build the tree directly from those paths?
+Let's head back to Slack. So far we assumed we already had the entire flowchart written down. What if we *don't* - what if we only have the five rows from our table at the start, and want to build the tree directly from those paths?
 
 Suppose I'm in Do Not Disturb, the channel isn't muted, and you override DnD. Do I get notified?
 
-In our original hardcoded tree we filled in the extra branches by hand. Given *only* those four paths? We genuinely don't know yet - nobody has written that path down!
+In our original hardcoded tree we filled in the extra branches by hand. Given *only* those five paths? We genuinely don't know yet - nobody has written that path down!
 
 Our original `Tree` forced every leaf to hold a `Boolean`. Good thing we already abstracted over the leaf type! Wrapping the leaf in `Option[A]` lets us distinguish the two cases cleanly: `None` means "unspecified hole", while `Some(false)` means "we explicitly decided not to notify".
 
@@ -759,17 +767,17 @@ val plain  = compose[Fact, Boolean, Model](paths)
 val cached = compose[Fact, Boolean, Cached](paths)
 ```
 
-Inserting that fifth path rebuilds three existing questions, adds a fourth, and fills one leaf - every other subtree is shared as-is between versions of the policy:
+Inserting that sixth path rebuilds three existing questions, adds a fourth, and fills one leaf - every other subtree is shared as-is between versions of the policy:
 
-| Policy | Covered leaves | Holes | Uncovered contexts out of 32 | New annotations for the edit |
+| Policy | Covered leaves | Holes | Uncovered contexts out of 64 | New annotations for the edit |
 |---|---:|---:|---:|---:|
-| Four paths | 4 | 2 | 6 | – |
-| Add override for Everything | 5 | 2 | 4 | 5 |
-| Add it again | 5 | 2 | 4 | 0 |
+| Five paths | 5 | 2 | 10 | – |
+| Add override for Everything | 6 | 2 | 6 | 5 |
+| Add it again | 6 | 2 | 6 | 0 |
 
 Why do we still have two holes after filling one? Because we replaced that hole with a new question (`Channel`), filled in `Everything`, and left `Mentions` open.
 
-Note that these are ordered paths: you can insert them in any order, as long as paths sharing a prefix agree on which question comes next. Also, a path that asks whether a channel is muted twice with conflicting answers is structurally representable even though it's unreachable in a fixed context - which is why the checks also verify all 32 contexts against an independent specification.
+Note that these are ordered paths: you can insert them in any order, as long as paths sharing a prefix agree on which question comes next. Also, a path that asks whether a channel is muted twice with conflicting answers is structurally representable even though it's unreachable in a fixed context - which is why the checks also verify all 64 contexts against an independent specification.
 
 ## Will it float?
 

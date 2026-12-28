@@ -120,7 +120,7 @@ object Refactorings:
 
   def check(): Unit =
     val depth = totalQuestions(Slack.program)
-    assert(depth == 11 && depth == routes(Slack.program).map(_.steps.size).sum)
+    assert(depth == 16 && depth == routes(Slack.program).map(_.steps.size).sum)
 
     import Titanic.*, Titanic.given
     val (training, _, _) = splitSample(read("titanic-features.csv"))
@@ -138,5 +138,5 @@ object Refactorings:
     compare(model, -1.0)
     val stages = pruningCandidates(model)
     stages.init.foreach(t => compare(t, t.head.minAlpha))
-    println(s"Bonus: $depth questions across four routes. " +
+    println(s"Bonus: $depth questions across five routes. " +
       s"para, apo and elgot agree with edit on a no-op and ${stages.size - 1} pruning passes.")

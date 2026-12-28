@@ -8,27 +8,29 @@ import Decisions
 
 data Preference = Everything | Mentions deriving (Eq, Ord, Bounded, Enum, Show)
 data Q x where
-  Muted, InDnD, Override, Mention :: Q Bool
+  Muted, InDnD, Override, DirectMessage, Mention :: Q Bool
   Channel :: Q Preference
 
 -- Refl is evidence that the edge label types agree. Muted and InDnD
 -- are still different questions, even though both accept Bool.
 instance TestEquality Q where
-  testEquality Muted Muted       = Just Refl
-  testEquality InDnD InDnD       = Just Refl
-  testEquality Override Override = Just Refl
-  testEquality Mention Mention   = Just Refl
-  testEquality Channel Channel   = Just Refl
-  testEquality _ _               = Nothing
+  testEquality Muted Muted                 = Just Refl
+  testEquality InDnD InDnD                 = Just Refl
+  testEquality Override Override           = Just Refl
+  testEquality DirectMessage DirectMessage = Just Refl
+  testEquality Mention Mention             = Just Refl
+  testEquality Channel Channel             = Just Refl
+  testEquality _ _                         = Nothing
 
-data Context = Context Bool Bool Bool Preference Bool
+data Context = Context Bool Bool Bool Preference Bool Bool
 
 answer :: Context -> Q x -> x
-answer (Context m d o c a) = \case
+answer (Context m d o c dm a) = \case
   Muted -> m
   InDnD -> d
   Override -> o
   Channel -> c
+  DirectMessage -> dm
   Mention -> a
 
 paths :: [Path Q Bool]
@@ -36,7 +38,8 @@ paths =
   [ Path [Muted :-> True] False
   , Path [Muted :-> False, InDnD :-> True, Override :-> False] False
   , Path [Muted :-> False, InDnD :-> False, Channel :-> Everything] True
-  , Path [Muted :-> False, InDnD :-> False, Channel :-> Mentions, Mention :-> True] True ]
+  , Path [Muted :-> False, InDnD :-> False, Channel :-> Mentions, DirectMessage :-> True] True
+  , Path [Muted :-> False, InDnD :-> False, Channel :-> Mentions, DirectMessage :-> False, Mention :-> True] True ]
 
 extra :: Path Q Bool
 extra = Path [Muted :-> False, InDnD :-> True, Override :-> True,
@@ -55,16 +58,16 @@ policy :: Store L (Cofree L Stats)
 policy = cached stats
 
 contexts :: [Context]
-contexts = [Context m d o c a | m <- bs, d <- bs, o <- bs,
-            c <- [Everything,Mentions], a <- bs] where bs = [False,True]
+contexts = [Context m d o c dm a | m <- bs, d <- bs, o <- bs,
+            c <- [Everything,Mentions], dm <- bs, a <- bs] where bs = [False,True]
 
 expected :: Bool -> Context -> Maybe Bool
-expected revised (Context m d o c a)
+expected revised (Context m d o c dm a)
   | m = Just False
   | d && not o = Just False
   | d && not revised = Nothing
   | c == Everything = Just True
-  | not d && a = Just True
+  | not d && (dm || a) = Just True
   | otherwise = Nothing
 
 check :: IO ()
@@ -78,11 +81,11 @@ check = do
                         in results plain raw == results policy annotated
                         && length (routes plain raw) == length ps
       orders = concatMap permutations (subsequences paths)
-  assertThat "orders" (length orders == 65 && all compareOrder orders)
+  assertThat "orders" (length orders == 326 && all compareOrder orders)
   assertThat "Slack before" (results policy before == map (expected False) contexts
-                          && summary before == Stats 5 4 2)
+                          && summary before == Stats 6 5 2)
   assertThat "Slack after" (results policy after == map (expected True) contexts
-                         && summary after == Stats 6 5 2)
+                         && summary after == Stats 7 6 2)
   let conflict p = either Just (const Nothing) (insert policy before p)
   assertThat "conflicts" (conflict (Path [] True) == Just PathEndsAtBranch
     && conflict (Path [InDnD :-> True] True) == Just DifferentQuestions
@@ -91,4 +94,4 @@ check = do
   -- A duplicate must return the old root without calling build at all.
   let noRebuild = policy {build = const (error "rebuilt duplicate")}
   assertThat "duplicate" (summary (ok (insert noRebuild after extra)) == summary after)
-  putStrLn "Slack: 65 orders, 32 contexts. Uncovered contexts 6 -> 4, holes 2 -> 2."
+  putStrLn "Slack: 326 orders, 64 contexts. Uncovered contexts 10 -> 6, holes 2 -> 2."

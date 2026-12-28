@@ -17,6 +17,7 @@ object Slack:
     case InDnD extends Fact[Boolean]
     case DnDOverride extends Fact[Boolean]
     case Channel extends Fact[Preference]
+    case DirectMessage extends Fact[Boolean]
     case Mention extends Fact[Boolean]
 
   import Fact.*
@@ -26,14 +27,16 @@ object Slack:
       muted: Boolean = false,
       dnd: Boolean = false,
       overrideDnD: Boolean = false,
+      directMessage: Boolean = false,
       mention: Boolean = false
   ):
     def answer[A](q: Fact[A]): A = q match
-      case Muted       => muted
-      case InDnD       => dnd
-      case DnDOverride => overrideDnD
-      case Channel     => preference
-      case Mention     => mention
+      case Muted         => muted
+      case InDnD         => dnd
+      case DnDOverride   => overrideDnD
+      case Channel       => preference
+      case DirectMessage => directMessage
+      case Mention       => mention
 
   def reader(facts: Facts): Fact ~> Id =
     new (Fact ~> Id):
@@ -41,23 +44,26 @@ object Slack:
 
   given AnswerSpace[Fact] with
     def values[A](q: Fact[A]): Vector[A] = q match
-      case Muted       => Vector(true, false)
-      case InDnD       => Vector(true, false)
-      case DnDOverride => Vector(true, false)
-      case Channel     => Preference.values.toVector
-      case Mention     => Vector(true, false)
+      case Muted         => Vector(true, false)
+      case InDnD         => Vector(true, false)
+      case DnDOverride   => Vector(true, false)
+      case Channel       => Preference.values.toVector
+      case DirectMessage => Vector(true, false)
+      case Mention       => Vector(true, false)
 
   // --- Policy paths ---
 
   private def step[A](q: Fact[A], a: A): Step[Fact, A] = Step(q, a)
   private val unmuted = Vector[Step[Fact, ?]](step(Muted, false))
   private val preference = unmuted :+ step(InDnD, false)
+  private val mentionsOnly = preference :+ step(Channel, Preference.Mentions)
 
   val mutedPath = Path(Vector[Step[Fact, ?]](step(Muted, true)), false)
   val dndPath = Path(unmuted ++ Vector(step(InDnD, true), step(DnDOverride, false)), false)
   val everythingPath = Path(preference :+ step(Channel, Preference.Everything), true)
-  val mentionPath = Path(preference ++ Vector(step(Channel, Preference.Mentions), step(Mention, true)), true)
-  val paths: Vector[Path[Fact, Boolean]] = Vector(mutedPath, dndPath, everythingPath, mentionPath)
+  val dmPath = Path(mentionsOnly :+ step(DirectMessage, true), true)
+  val mentionPath = Path(mentionsOnly ++ Vector(step(DirectMessage, false), step(Mention, true)), true)
+  val paths: Vector[Path[Fact, Boolean]] = Vector(mutedPath, dndPath, everythingPath, dmPath, mentionPath)
 
   val overridePath = Path(
     unmuted ++ Vector(step(InDnD, true), step(DnDOverride, true), step(Channel, Preference.Everything)),
@@ -108,7 +114,7 @@ object Slack:
 
     // 2. Incremental insertion, structural sharing, and conflict checks.
     val original = cachedProgram
-    assert(original.head == Stats(5, 4, 2))
+    assert(original.head == Stats(6, 5, 2))
 
     var rebuilt = 0
     given statsEmbed: Embed[L, Cached] with
@@ -119,7 +125,7 @@ object Slack:
 
     val additional = overridePath
     val after = insert(original, additional).toOption.get
-    assert(rebuilt == 5 && after.head == Stats(6, 5, 2))
+    assert(rebuilt == 5 && after.head == Stats(7, 6, 2))
 
     def child(t: Cached, s: Step[Fact, ?]): Cached =
       val b = t.tail.value.toOption.get
@@ -171,13 +177,13 @@ object Slack:
       val cached = compose[Fact, Boolean, Cached](order).toOption.get
       assert(equivalent(cached, expected))
 
-    // 5. Exhaustive check across all 32 fact combinations against an independent spec.
+    // 5. Exhaustive check across all 64 fact combinations against an independent spec.
     def decide(c: Facts, withOverride: Boolean): Option[Boolean] =
       if c.muted then Some(false)
       else if c.dnd && !c.overrideDnD then Some(false)
       else if c.dnd && !withOverride then None
       else if c.preference == Preference.Everything then Some(true)
-      else if !c.dnd && c.mention then Some(true)
+      else if !c.dnd && (c.directMessage || c.mention) then Some(true)
       else None
 
     var snapshots = 0
@@ -188,9 +194,10 @@ object Slack:
       muted <- List(false, true)
       dnd <- List(false, true)
       overrideDnD <- List(false, true)
+      directMessage <- List(false, true)
       mention <- List(false, true)
     do
-      val facts = Facts(pref, muted, dnd, overrideDnD, mention)
+      val facts = Facts(pref, muted, dnd, overrideDnD, directMessage, mention)
       val alg = select[Fact, Option[Boolean]](reader(facts))
       val expectedOne = Option.when(!muted && dnd && !overrideDnD)(false)
       assert(cata(one)(alg) == expectedOne && hylo(seed)(grow)(alg) == expectedOne)
@@ -213,6 +220,6 @@ object Slack:
       assert(evaluate[Fact, Id, Cached, Option[Boolean]](after)(reader(facts)) == revised)
       snapshots += 1
 
-    assert((snapshots, missing, stillMissing) == (32, 6, 4))
+    assert((snapshots, missing, stillMissing) == (64, 10, 6))
     println(s"Slack: $snapshots contexts, $missing -> $stillMissing uncovered, ${original.head.missing} -> ${after.head.missing} holes.")
-    println("  65 subset/order combinations, 5 new annotations, duplicate root and unchanged sibling shared.")
+    println("  326 subset/order combinations, 5 new annotations, duplicate root and unchanged sibling shared.")

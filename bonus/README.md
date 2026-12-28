@@ -77,7 +77,7 @@ The checks run all three alternatives against `pruneAt` on a no-op and across al
 
 ## How many questions did we ask?
 
-There's a sneaky ambiguity in that question. Our Slack policy has five question nodes in total. If we walk each of the four covered paths once, how many answers do we end up supplying?
+There's a sneaky ambiguity in that question. Our Slack policy has six question nodes in total. If we walk each of the five covered paths once, how many answers do we end up supplying?
 
 We could enumerate all the paths and sum their lengths. Or notice something cleaner: every question node adds 1 to the length of *every* covered path passing through it. And conveniently, our `statistics` algebra already counts how many covered paths sit beneath each node!
 
@@ -90,13 +90,13 @@ zygo[L, Model, Stats, Int](tree)(statistics) {
 }
 ```
 
-That gives us `11` (`1 + 3 + 3 + 4`). Holes contribute zero. (This weights every covered path equally; for real expected latency you'd weight each path by how often traffic actually hits it.)
+That gives us `16` (`1 + 3 + 3 + 4 + 5`). Holes contribute zero. (This weights every covered path equally; for real expected latency you'd weight each path by how often traffic actually hits it.)
 
 That's a *zygomorphism*: a main fold that gets to read the results of an auxiliary fold at every step. In [Refactorings.scala](Refactorings.scala), it's just a single `cata` whose carrier is `(B, A)` - the auxiliary algebra sees only the `B`s, the main algebra sees both, and unlike `para` we don't have to keep the original child subtree around.
 
 ## A few things to try
 
-* `totalQuestions`'s auxiliary fold already counts holes. Update the main algebra to include `stats.missing` as well - the sum across all six leaf depths should jump to `18`. Which two paths added `7`?
+* `totalQuestions`'s auxiliary fold already counts holes. Update the main algebra to include `stats.missing` as well - the sum across all seven leaf depths should jump to `24`. Which two paths added `8`?
 * Instrument `grow` inside `compare`. On the first real pruning pass, how many calls do `apo` and `elgot` avoid compared to `bottomUp`? Count calls to `skip` separately too.
 * Write two different summary algebras that both return `Int`. How could you stop a tree built with one from being edited with the other? Try wrapping the annotation in an `opaque type` scoped to a class that owns the algebra.
 * Check out `TestEquality` in [the Haskell insertion code](../haskell/src/Decisions.hs). Our Scala code relies on closed question enums having sensible equality. What evidence would you ask the compiler for if the question family were open?

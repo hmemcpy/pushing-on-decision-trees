@@ -23,7 +23,9 @@ object FromSlack:
   val preferences = Node(Channel, {
     case Preference.Everything => Leaf(true)
     case Preference.Mentions =>
-      Node(Mention, mentioned => Leaf(mentioned))
+      Node(DirectMessage, dm =>
+        if dm then Leaf(true)
+        else Node(Mention, mentioned => Leaf(mentioned)))
   })
 
   val notifications = Node(Muted, muted =>
@@ -47,7 +49,7 @@ object FromSlack:
   // --- Explicit stages -> Coalgebra ---
 
   enum Stage:
-    case Start, CheckDnD, CheckOverride, CheckChannel, CheckMention
+    case Start, CheckDnD, CheckOverride, CheckChannel, CheckDirectMessage, CheckMention
     case Finish(result: Boolean)
 
   import Stage.*
@@ -61,8 +63,9 @@ object FromSlack:
     case CheckOverride => Right(choices(DnDOverride)(a => if a then CheckChannel else Finish(false)))
     case CheckChannel => Right(choices(Channel) {
       case Preference.Everything => Finish(true)
-      case Preference.Mentions => CheckMention
+      case Preference.Mentions => CheckDirectMessage
     })
+    case CheckDirectMessage => Right(choices(DirectMessage)(a => if a then Finish(true) else CheckMention))
     case CheckMention => Right(choices(Mention)(a => Finish(a)))
     case Finish(result) => Left(result)
   }
@@ -78,10 +81,11 @@ object FromSlack:
       muted <- List(false, true)
       dnd <- List(false, true)
       overrideDnD <- List(false, true)
+      directMessage <- List(false, true)
       mention <- List(false, true)
     do
-      val facts = Facts(pref, muted, dnd, overrideDnD, mention)
-      val expected = !muted && (!dnd || overrideDnD) && (pref == Preference.Everything || mention)
+      val facts = Facts(pref, muted, dnd, overrideDnD, directMessage, mention)
+      val expected = !muted && (!dnd || overrideDnD) && (pref == Preference.Everything || directMessage || mention)
       val ask = Slack.reader(facts)
       val alg = select[Fact, Boolean](ask)
 
@@ -99,4 +103,4 @@ object FromSlack:
       assert(paths.filter(_.steps.forall(agrees(_))) == Vector(Path(steps, decision)))
       assert(run(explicit)(explain(ask)).run == (steps, Right(decision)))
 
-    println("Slack warm-up: Id, Writer and the tree interpreters agree on all 32 inputs. Each trace matches the selected route.")
+    println("Slack warm-up: Id, Writer and the tree interpreters agree on all 64 inputs. Each trace matches the selected route.")

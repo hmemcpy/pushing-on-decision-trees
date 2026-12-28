@@ -8,7 +8,7 @@ So, an `ana` followed by a `cata`. And if all I'm interested in is the answer, I
 
 There, I've saved you the trouble of reading the rest of this README :)
 
-What I wanted to find out was whether I'd actually arrive at any of the above if I sat down to model Slack's notifications in Scala.
+What I wanted to find out was whether I'd actually arrive at any of the above if I sat down to model Slack's notifications in Scala. I thought this would be a good opportunity to try an approach I'd seen in Rob Norris's talk - start with a concrete data type and see what happens if I start abstracting over parts of it.
 
 ### Before we start
 
@@ -17,7 +17,7 @@ I'm assuming you're reasonably comfortable with Scala 3 and Cats and have seen t
 * Rob Norris, [Pure Functional Database Programming with Fixpoint Types](https://www.youtube.com/watch?v=rBmx9NsNSXM)
 * Zainab Ali, [Exploring Decision Trees with Matryoshka](https://www.youtube.com/watch?v=TrPlVnoLxTI)
 
-I'll borrow Rob's method of “pushing types”. Write a perfectly ordinary, very specific implementation. Change one thing about the problem, see which part of the code gets in the way, and abstract over the thing that changes. Every once in a while, have a good look at the type you've just written. You may recognise it.
+Rob refers to this as “pushing types”. Write a perfectly ordinary, very specific implementation. Change one thing about the problem, see which part of the code gets in the way, and abstract over the thing that changes. Every once in a while, have a good look at the type you've just written. You may recognise it.
 
 I'll be redefining things as we go. The linked Scala files contain the runnable examples. From the root of the repository, with [Scala CLI](https://scala-cli.virtuslab.org/) installed, run any of the following.
 
@@ -264,20 +264,70 @@ In this strict fold the children have already been evaluated by the time `select
 
 Some time later I was trying to explain to my son how [Akinator](https://akinator.com/) works. You think of a character and the genie asks you questions until, somewhat annoyingly, it guesses who you're thinking of.
 
-I wrote a [little guessing game](src/Akinator.scala) with six characters. I have no idea what the actual genie does. Mine asks the question with the highest expected information gain, updates the probabilities using Bayes' rule and removes the question. An unknown answer simply removes it. Once the best candidate reaches 95% or I run out of questions, I make a guess.
+I had a go at implementing something like it in Scala. I wasn't thinking about Slack or recursion schemes at all. I was mostly curious how the genie knows which question to ask next.
 
-Hang on. I've written this before. I have some state, a question, and a way of obtaining the next state given an answer. This time the person supplying the answer is sitting next to me.
+I have no idea what the actual genie does. In [my little guessing game](src/Akinator.scala) each character has a profile assigning a probability to each yes answer. I ask the question with the highest expected information gain, update the probabilities using Bayes' rule and remove the question. An unknown answer simply removes it. Once the best candidate reaches 95% or I run out of questions, I make a guess. Three of my six characters are musicians, so as it happens the most informative first question is about musicians (about 0.92 bits).
 
-A profile in my game assigns a probability to each yes answer. Three of the six candidates are musicians. I'm fairly certain that James Hetfield is one and Albert Einstein isn't. Asking about musicians first buys me about 0.92 bits. Asking whether the person is a scientist favours Einstein, but tells me considerably less if the answer is no.
-
-Suppose I already know which question to ask. Here's the bit of the game that actually talks to my son.
+Rather than using strings to represent the questions and answers, I can model them like so (leaving out the text of the prompts).
 
 ```scala
-def ask(game: Game, attr: Attribute): IO[Game] =
-  console(Question.Observe(attr)).map(a => game.update(attr, a))
+enum Attribute:
+  case Real, Musician, Guitar, Male, Metal, Scientist
+
+enum Answer:
+  case Yes, No, Unknown
 ```
 
-In the Slack example I got away with a pure `ctx.answer`. What happens to my nice little `hylo` when there's an `IO` involved?
+My `Game` keeps the current distribution of candidates and the remaining attributes to ask about. Given an `Attribute` and an `Answer`, `game.update(attr, a)` gives me the new game state. Here's a perfectly reasonable way of playing the game.
+
+```scala
+def playDirect(game: Game)(ask: Attribute => IO[Answer]): IO[Guess] =
+  if game.best.confidence >= 0.95 then IO.pure(game.best)
+  else Information.best(game.remaining)(game.informationGain) match
+    case None => IO.pure(game.best)
+    case Some((attr, _)) =>
+      ask(attr).flatMap(a => playDirect(game.update(attr, a))(ask))
+```
+
+At this point the questions and answers started looking suspiciously familiar. In the Slack example I had a question called `Muted` whose answer was a `Boolean`, and a question called `Channel` whose answer was a `Preference`. Here I had a question about an `Attribute`, whose answer was an `Answer`.
+
+Was I modelling a decision tree again?
+
+I can give the questions in the guessing game the same shape as the Slack ones, even though every question in this game happens to have the same answer type.
+
+```scala
+enum Question[A]:
+  case Observe(attribute: Attribute) extends Question[Answer]
+
+given AnswerSpace[Question] with
+  def values[A](q: Question[A]): Vector[A] = q match
+    case Question.Observe(_) => Answer.values.toVector
+```
+
+And here's the more interesting bit. Remember the `Q[_]` and the `A` we abstracted over in Slack?
+
+```scala
+type SlackLayer[R] = View[Slack.Question, Slack.Outcome, R]
+type L[R]          = View[Question, Guess, R]
+```
+
+In Slack I knew the flowchart ahead of time. Here the next question depends on all the answers I've received so far. But I don't need to know how a question was selected in order to model the decision. I need the question and a way of producing the next state for each answer. The code in `playDirect` already tells me how to do both.
+
+```scala
+val next = Coalgebra[L, Game] { game =>
+  if game.best.confidence >= 0.95 then Left(game.best)
+  else Information.best(game.remaining)(game.informationGain) match
+    case None => Left(game.best)
+    case Some((attr, _)) =>
+      Right(choices(Question.Observe(attr))(a => game.update(attr, a)))
+}
+```
+
+Compare this with the Slack coalgebra. Where `choices(Muted)` had two possible `Stage`s, `choices(Question.Observe(attr))` has three possible `Game`s. One tree ends in notification outcomes, the other in guesses. The business of building and consuming the tree hasn't changed.
+
+Which was not at all what I set out to do! There's one rather important difference between the two examples, though. My son's the one supplying the answer. The pure `ctx.answer` becomes a console interpreter of type `Question ~> IO`.
+
+What happens to my nice little `hylo` when there's an `IO` involved?
 
 ```scala
 // step  : S => M[F[S]]
@@ -300,9 +350,9 @@ val chooseOne = Algebra[L, IO[Guess]] {
 }
 ```
 
-Now I'm constructing three actions and executing only the one he picks. That works. With an eager coalgebra I'd still have to construct every possible game state up front. For six characters I can live with that. For six million I'd be tempted to go and do something else. The [Haskell version](haskell/src/Guessing.hs) gets away with exactly this trick thanks to laziness.
+I can pass `next` and `chooseOne` to the very same `hylo` I used for Slack. Now I'm constructing three actions and executing only the one he picks. That works. With an eager coalgebra I'd still have to construct every possible game state up front. For six characters I can live with that. For six million I'd be tempted to go and do something else. The [Haskell version](haskell/src/Guessing.hs) gets away with exactly this trick thanks to laziness.
 
-I could just ask the question in the step, as in `ask` above, and return a single next state. In fact, if I only wanted to play the game, that would do nicely. But I also want to be able to inspect it afterwards, including the bits we didn't play.
+I could just ask the question in the step, as in `playDirect` above, and return a single next state. In fact, if I only wanted to play the game, that would do nicely. But I also want to be able to inspect it afterwards, including the bits we didn't play.
 
 ### Two uses for Free
 
@@ -313,7 +363,7 @@ def observe(attr: Attribute): Free[Question, Answer] =
   Free.liftF[Question, Answer](Question.Observe(attr))
 ```
 
-If I replace `console(...)` with `observe(attr)` in `ask`, the `map` stays exactly as it is. Add the decision to stop and I get [the following](src/Akinator.scala).
+In `playDirect` I asked for an `IO[Answer]`. What if the act of asking were represented by a `Free[Question, Answer]` instead? I can still describe how an answer produces the next game. Add the decision to stop and I get [the following](src/Akinator.scala).
 
 ```scala
 type Program[R] = Free[Question, R]
@@ -515,7 +565,7 @@ These are ordered paths. Insertion order can vary, but two paths that share a pr
 
 ## Will it float?
 
-At this point I had two examples which I'd been developing together. I wanted to try a third one. Would Zainab's [Titanic example](https://github.com/zainab-ali/titanic) fit?
+What started out as modelling Slack's notifications turned into a way of modelling another problem entirely. I wanted to try a third one. Would Zainab's [Titanic example](https://github.com/zainab-ali/titanic) fit?
 
 This time I don't know the paths. I have a bunch of passengers and I know who survived. The seed is a set of labelled rows, the remaining features and a fallback prediction. Pick a feature, partition the rows by answer and remove that feature. A pure group, or a group with no useful split, becomes a leaf.
 

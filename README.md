@@ -666,15 +666,15 @@ object Branch:
 import Branch.choices
 ```
 
-Stop and look at `TreeF` now. With `Branch` in hand, a single layer is literally just an `Either` of a leaf value `A` or a `Branch[Q, R]`! And what is `Fix[[R] =>> Either[A, Branch[Q, R]]]`? We've seen that exact shape before - it's `Free` again, except this time over a functor of explicit `Branch`es instead of individual questions. Let's call a single layer `View`:
+Stop and look at `TreeF` now. With `Branch` in hand, a single layer is literally just an `Either` of a leaf value `A` or a `Branch[Q, R]`! And what is `Fix[[R] =>> Either[A, Branch[Q, R]]]`? We've seen that exact shape before - it's `Free` again, except this time over a functor of explicit `Branch`es instead of individual questions. Let's call a single layer `Layer`:
 
 ```scala
-type View[Q[_], A, R] = Either[A, Branch[Q, R]]
+type Layer[Q[_], A, R] = Either[A, Branch[Q, R]]
 type Tree[Q[_], A] = Free[[R] =>> Branch[Q, R], A]
 type Model = Tree[Fact, Boolean]
 ```
 
-`Leaf(a)` is `Free.pure(a)`, wrapping a branch of children is `Free.roll(branch)`, and `tree.resume.swap` peels off one layer as a `View`.
+`Leaf(a)` is `Free.pure(a)`, wrapping a branch of children is `Free.roll(branch)`, and `tree.resume.swap` peels off one layer as a `Layer`.
 
 Now here's a fun question: can we recover this inspectable tree directly from the `Free` programs we *already* wrote? We know how to interpret a program into any monad - and what is `Tree`? A monad!
 
@@ -719,10 +719,10 @@ That's the whole trip from the left-hand expression tree to the right-hand flowc
 
 We just tabulated an existing program into a tree. Now let's go back to our original itch: can we unfold the exact same tree directly from Slack's flowchart?
 
-Let's give every box in the flowchart a name (`Stage`). A single layer of our tree has type `View[Fact, Boolean, R]`, so we'll pin down the question and leaf types and leave only the recursive slot `R` open:
+Let's give every box in the flowchart a name (`Stage`). A single layer of our tree has type `Layer[Fact, Boolean, R]`, so we'll pin down the question and leaf types and leave only the recursive slot `R` open:
 
 ```scala
-type L[R] = View[Fact, Boolean, R]
+type L[R] = Layer[Fact, Boolean, R]
 
 enum Stage:
   case Start, CheckDnD, CheckOverride, CheckChannel, CheckDirectMessage, CheckMention
@@ -832,7 +832,7 @@ The checks test all 64 combinations of facts, verify that `ana` and `tabulate` p
 Let's see if the exact same machinery handles Akinator. In Slack the seed was a `Stage` in the flowchart; here the seed is the current `Game`. Our `step` function already told us how to pick the next question and compute the updated game for each answer:
 
 ```scala
-type L[R] = View[Question, Guess, R]
+type L[R] = Layer[Question, Guess, R]
 
 val next = Coalgebra[L, Game] { game =>
   if game.best.confidence >= 0.95 then Left(game.best)
@@ -856,7 +856,7 @@ Now for a twist. In Slack, `select` had type `L[Boolean] => Boolean`. If we try 
 Enter `hyloM`! (Droste actually implements the pure schemes in terms of `hyloM` over `Eval` so they stay stack-safe.) Here's a detail we brushed past in `fused`: to hand the child results to `join`, we now have to turn `F[M[A]]` into `M[F[A]]`. That's why `hyloM` needs a `Traverse` instead of a plain `Functor`. The final code upgrades our `Branch` `Functor` to a `Traverse` over the vector of children (leaving labels alone), and composes it with `Either`'s `Traverse` for the whole layer:
 
 ```scala
-given viewTraverse[Q[_], A]: Traverse[[R] =>> View[Q, A, R]] =
+given layerTraverse[Q[_], A]: Traverse[[R] =>> Layer[Q, A, R]] =
   Traverse[[R] =>> Either[A, R]].compose[[R] =>> Branch[Q, R]]
 ```
 
@@ -886,8 +886,8 @@ Our original Boolean expression filled in the extra branches. Given *only* those
 Our original `Tree` forced every leaf to hold a `Boolean`. Good thing we already abstracted over the leaf type! Wrapping the leaf in `Option[A]` lets us distinguish the two cases cleanly: `None` means "unspecified hole", while `Some(false)` means "we explicitly decided not to notify".
 
 ```scala
-type Policy[Q[_], A] = Tree[Q, Option[A]]
-type Model = Policy[Fact, Boolean]
+type PartialTree[Q[_], A] = Tree[Q, Option[A]]
+type Model = PartialTree[Fact, Boolean]
 ```
 
 Remember the `steps` our `Writer` interpreter logged earlier when DnD was on? Pair those steps with `sent`, and we have one exact row of our table:
@@ -904,7 +904,7 @@ Look at that: the output of our tracing interpreter just became the input to a t
 We already know how to unfold a tree for a single path. The seed is the list of remaining steps, wrapped in an `Option`: `Some(Nil)` means we matched every step on the path, while `None` means an answer took us off the path, so that branch ends in a hole.
 
 ```scala
-type L[R] = View[Fact, Option[Boolean], R]
+type L[R] = Layer[Fact, Option[Boolean], R]
 type Cursor = Option[List[Step[Fact, ?]]]
 
 def follow(path: Path[Fact, Boolean]): Coalgebra[L, Cursor] =
@@ -1034,11 +1034,11 @@ One small subtlety to keep in mind: if you pass a modified layer into `Descend` 
 With `edit` in place, `compose` starts from a single uncovered leaf and folds over a list of paths using `insert`. It needs both `Project` and `Embed` because each insertion inspects the existing tree before re-wrapping the changed spine:
 
 ```scala
-type Cached = Cofree[L, Stats]
-given statsEmbed: Embed[L, Cached] = cachedEmbed(statistics)
+type Annotated = Cofree[L, Stats]
+given statsEmbed: Embed[L, Annotated] = cachedEmbed(statistics)
 
-val plain  = compose[Fact, Boolean, Model](paths)
-val cached = compose[Fact, Boolean, Cached](paths)
+val plain     = compose[Fact, Boolean, Model](paths)
+val annotated = compose[Fact, Boolean, Annotated](paths)
 ```
 
 Inserting that sixth path rebuilds three existing questions, adds a fourth, and fills one leaf - every other subtree is shared as-is between versions of the policy:
@@ -1058,14 +1058,14 @@ Note that these are ordered paths: you can insert them in any order, as long as 
 We started with five rows and built a tree. How do we export that tree back to Decisions4s? Fold it into paths! Every covered leaf becomes a row with no conditions yet, every hole drops out, and on the way back up we prepend each edge's question and answer:
 
 ```scala
-val rows = routes(Slack.program)   // the five-path Slack policy
-val table = Slack.table(rows)
+val rows = pathsOf(Slack.partial)   // the five-path Slack policy
+val table = Slack.decisionTable(rows)
 val result = table.evaluateSingle(facts).output.map(_.map(_.decision))
 ```
 
 Since `facts` still has DnD on and no override, `result` is `Right(Some(false))`.
 
-Inside `Slack.table`, we build a `Facts[UnaryTest]` using `fields`: if the path answered that question, test equality against that answer; otherwise drop in `it.catchAll` - our dash! This assumes read-once paths with valid domain answers, so `Tables.single` rejects repeated questions and out-of-domain values upfront.
+Inside `Slack.decisionTable`, we build a `Facts[UnaryTest]` using `fields`: if the path answered that question, test equality against that answer; otherwise drop in `it.catchAll` - our dash! This assumes read-once paths with valid domain answers, so `Tables.single` rejects repeated questions and out-of-domain values upfront.
 
 Here we don't want rule order hiding a bug in the exported table, so we use `HitPolicy.Single`: two matching rows become an error (`Left`), a hole becomes `Right(None)`, and an explicit "don't notify" stays `Right(Some(false))`. Our checks even sneak in a duplicate muted row to make sure every muted input is rejected.
 
@@ -1104,7 +1104,7 @@ case class Example(passenger: Passenger[Id], label: Label)
 case class Prediction(label: Label, counts: Counts)
 
 type Model = Tree[Question, Prediction]
-type L[R] = View[Question, Prediction, R]
+type L[R] = Layer[Question, Prediction, R]
 ```
 
 `q.ticket.extract(passenger)` pulls out the ticket class, the other enums derive `Finite` just like `Ticket`, and `schema.all` gives us all six questions in declaration order without repeating the field names. Unlike Slack, we don't know the branches ahead of time. Our seed is a `Training` state: the labeled rows left at this node, the unused feature questions, and a fallback label in case a branch ends up empty:
@@ -1271,7 +1271,7 @@ And we did eventually get our table back - it's just that I wrote the first five
 The walkthrough above builds the model step by step. The runnable code uses the final shared abstractions rather than keeping every intermediate type around:
 
 * [Boolean expressions](src/Expressions.scala), [typed fields and finite domains](src/Schema.scala) and [exporting Decisions4s tables](src/Tables.scala)
-* [Slack warm-up](src/FromSlack.scala) and [composing Slack's notification policy](src/Slack.scala)
+* [Slack expressions and tagless final](src/SlackPolicy.scala) and [composing Slack's partial policy](src/Slack.scala)
 * [Akinator](src/Akinator.scala)
 * [Titanic](src/Titanic.scala)
 * [The shared decision tree machinery](src/Decisions.scala), [recursion schemes](src/Schemes.scala) and [information gain](src/Information.scala)

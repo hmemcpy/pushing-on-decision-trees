@@ -5,7 +5,7 @@ import Decisions.*, Decisions.given
 import Schemes.*, Schemes.given
 
 /** Bonus recursion schemes (para, zygo, apo, elgot) built on the same stack-safe cata and hylo. */
-object Refactorings:
+object BonusSchemes:
 
   // --- Scheme derivations ---
 
@@ -119,8 +119,8 @@ object Refactorings:
     verify(tree, expected, byNode)
 
   def check(): Unit =
-    val depth = totalQuestions(Slack.program)
-    assert(depth == 16 && depth == routes(Slack.program).map(_.steps.size).sum)
+    val depth = totalQuestions(Slack.partial)
+    assert(depth == 16 && depth == pathsOf(Slack.partial).map(_.steps.size).sum)
 
     import Titanic.*, Titanic.given
     val (training, _, _) = splitSample(read("titanic-features.csv"))
@@ -138,5 +138,5 @@ object Refactorings:
     compare(model, -1.0)
     val stages = pruningCandidates(model)
     stages.init.foreach(t => compare(t, t.head.minAlpha))
-    println(s"Bonus: $depth questions across five routes. " +
+    println(s"Bonus: $depth questions across five paths. " +
       s"para, apo and elgot agree with edit on a no-op and ${stages.size - 1} pruning passes.")

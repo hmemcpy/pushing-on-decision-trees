@@ -118,7 +118,7 @@ prune threshold root = either absurd (fromMaybe root) (edit (build model) plan r
   where
     eligible t = leaves c > 1 && minAlpha c <= threshold + 1e-12 where c = summary t
     mark t = (t, if eligible t then Just () else Nothing)
-    plan :: Model -> () -> Either Void (Plan L Model ())
+    plan :: Model -> () -> Either Void (Edit L Model ())
     plan t ()
       | not (eligible t) = Right Keep
       | alpha (summary t) <= threshold + 1e-12 = Right (Replace (leaf (Prediction (majority n) n)))

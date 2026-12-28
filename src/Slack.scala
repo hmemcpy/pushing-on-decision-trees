@@ -44,7 +44,7 @@ object Slack:
       rule(any, false)
     ), "Notify", HitPolicy.First)
 
-  def table(rows: Vector[Path[Fact, Boolean]]) =
+  def decisionTable(rows: Vector[Path[Fact, Boolean]]) =
     import Tables.given
     Tables.single(schema, "Notify")(rows, HKD.gatherGivens[Facts, LiteralShow])
 
@@ -69,8 +69,8 @@ object Slack:
 
   // --- Coverage annotations and composed policies ---
 
-  type L[R] = View[Fact, Option[Boolean], R]
-  type Model = Policy[Fact, Boolean]
+  type L[R] = Layer[Fact, Option[Boolean], R]
+  type Model = PartialTree[Fact, Boolean]
 
   // Counts tree leaves; one missing leaf can represent multiple input contexts.
   case class Stats(questions: Int, covered: Int, missing: Int)
@@ -83,11 +83,11 @@ object Slack:
       Stats(1 + xs.map(_.questions).sum, xs.map(_.covered).sum, xs.map(_.missing).sum)
   }
 
-  lazy val program = compose[Fact, Boolean, Model](paths).toOption.get
+  lazy val partial = compose[Fact, Boolean, Model](paths).toOption.get
 
-  type Cached = Cofree[L, Stats]
-  given statsEmbed: Embed[L, Cached] = cachedEmbed(statistics)
-  lazy val cachedProgram = compose[Fact, Boolean, Cached](paths).toOption.get
+  type Annotated = Cofree[L, Stats]
+  given statsEmbed: Embed[L, Annotated] = cachedEmbed(statistics)
+  lazy val annotated = compose[Fact, Boolean, Annotated](paths).toOption.get
 
   // Single-path unfold: None means we took a different branch, Some(Nil) means we matched.
   type Cursor = Option[List[Step[Fact, ?]]]
@@ -105,16 +105,16 @@ object Slack:
     val seed: Cursor = Some(dndPath.steps.toList)
     val grow = follow(dndPath)
     val one = ana[L, Cursor, Model](seed)(grow)
-    assert(routes(one) == Vector(dndPath))
+    assert(pathsOf(one) == Vector(dndPath))
     assert(cata(one)(statistics) == Stats(3, 1, 3))
     assert(hylo(seed)(grow)(statistics) == Stats(3, 1, 3))
 
     // 2. Incremental insertion, structural sharing, and conflict checks.
-    val original = cachedProgram
+    val original = annotated
     assert(original.head == Stats(6, 5, 2))
 
     var rebuilt = 0
-    given statsEmbed: Embed[L, Cached] with
+    given statsEmbed: Embed[L, Annotated] with
       def algebra = Algebra { layer =>
         rebuilt += 1
         Slack.statsEmbed.algebra(layer)
@@ -124,10 +124,10 @@ object Slack:
     val after = insert(original, additional).toOption.get
     assert(rebuilt == 5 && after.head == Stats(7, 6, 2))
 
-    def child(t: Cached, s: Step[Fact, ?]): Cached =
+    def child(t: Annotated, s: Step[Fact, ?]): Annotated =
       val b = t.tail.value.toOption.get
       b.edges.find((a, _) => Step(b.question, a) == s).get._2
-    def sibling(t: Cached) = child(child(t, step(q.muted, false)), step(q.dnd, false))
+    def sibling(t: Annotated) = child(child(t, step(q.muted, false)), step(q.dnd, false))
     assert(sibling(after) eq sibling(original))
 
     val again = insert(after, additional).toOption.get
@@ -136,32 +136,32 @@ object Slack:
     val conflict = additional.copy(result = false)
     assert(insert(after, conflict) == Left(Error.ConflictingOutcome))
     assert(rebuilt == 5)
-    assert(compose[Fact, Boolean, Cached](paths :+ mutedPath.copy(result = true))
+    assert(compose[Fact, Boolean, Annotated](paths :+ mutedPath.copy(result = true))
       == Left(Error.ConflictingOutcome))
-    assert(insert(program, mutedPath).exists(_ eq program))
+    assert(insert(partial, mutedPath).exists(_ eq partial))
 
-    val updated = insert(program, additional).toOption.get
+    val updated = insert(partial, additional).toOption.get
     assert(annotate[L, Model, Stats](updated)(statistics).head == after.head)
 
     // 3. Order independence and domain validation errors.
-    val allRoutes = routes(program.map(Option(_))) // Includes uncovered leaves.
-    val expectedRoutes = routes(program)
-    assert(expectedRoutes.toSet == paths.toSet)
+    val allPaths = pathsOf(partial.map(Option(_))) // Includes uncovered leaves.
+    val expectedPaths = pathsOf(partial)
+    assert(expectedPaths.toSet == paths.toSet)
     for ps <- paths.permutations do
       val policy = compose[Fact, Boolean, Model](ps).toOption.get
-      assert(routes(policy) == expectedRoutes)
-      val cached = compose[Fact, Boolean, Cached](ps).toOption.get
+      assert(pathsOf(policy) == expectedPaths)
+      val cached = compose[Fact, Boolean, Annotated](ps).toOption.get
       assert(cached.head == original.head)
 
-    assert(insert(program, mutedPath.copy(result = true)) == Left(Error.ConflictingOutcome))
-    assert(insert(program, Path(unmuted, true)) == Left(Error.PathEndsAtBranch))
-    assert(insert(program, Path(Vector[Step[Fact, ?]](step(q.dnd, true)), true)) == Left(Error.DifferentQuestions))
-    assert(insert(program, mutedPath.copy(steps = mutedPath.steps :+ step(q.dnd, true))) == Left(Error.PathPastLeaf))
+    assert(insert(partial, mutedPath.copy(result = true)) == Left(Error.ConflictingOutcome))
+    assert(insert(partial, Path(unmuted, true)) == Left(Error.PathEndsAtBranch))
+    assert(insert(partial, Path(Vector[Step[Fact, ?]](step(q.dnd, true)), true)) == Left(Error.DifferentQuestions))
+    assert(insert(partial, mutedPath.copy(steps = mutedPath.steps :+ step(q.dnd, true))) == Left(Error.PathPastLeaf))
     assert(Branch.checked(q.muted, Vector(true -> 1, true -> 2)) == Left(Error.DuplicateAnswer))
     assert(Branch.checked(q.muted, Vector(true -> 1)) == Left(Error.MissingAnswer))
 
     // 4. Every subset and insertion order produces the exact same annotated tree.
-    def equivalent(x: Cached, y: Cached): Boolean =
+    def equivalent(x: Annotated, y: Annotated): Boolean =
       x.head == y.head && ((x.tail.value, y.tail.value) match
         case (Left(a), Left(b)) => a == b
         case (Right(a), Right(b)) =>
@@ -171,7 +171,7 @@ object Slack:
 
     for n <- 0 to paths.size; subset <- paths.combinations(n); order <- subset.permutations do
       val expected = annotate[L, Model, Stats](compose[Fact, Boolean, Model](subset).toOption.get)(statistics)
-      val cached = compose[Fact, Boolean, Cached](order).toOption.get
+      val cached = compose[Fact, Boolean, Annotated](order).toOption.get
       assert(equivalent(cached, expected))
 
     // 5. Exhaustive check across all 64 fact combinations against an independent spec.
@@ -183,11 +183,11 @@ object Slack:
       else if !c.dnd && (c.directMessage || c.mention) then Some(true)
       else None
 
-    val partial = table(paths)
-    val extended = table(routes(updated))
-    val overlapping = table(paths :+ mutedPath)
+    val partialTable = decisionTable(paths)
+    val extendedTable = decisionTable(pathsOf(updated))
+    val overlapping = decisionTable(paths :+ mutedPath)
     val repeated = mutedPath.copy(steps = mutedPath.steps ++ mutedPath.steps)
-    assert(scala.util.Try(table(Vector(repeated))).failed.get.isInstanceOf[IllegalArgumentException])
+    assert(scala.util.Try(decisionTable(Vector(repeated))).failed.get.isInstanceOf[IllegalArgumentException])
     var snapshots = 0
     var missing = 0
     var stillMissing = 0
@@ -206,23 +206,23 @@ object Slack:
 
       def agrees[X](s: Step[Fact, X]): Boolean = s.question.extract(facts) == s.answer
       val expected = paths.find(_.steps.forall(agrees(_)))
-      val result = run(program)(reader(facts))
+      val result = run(partial)(reader(facts))
       assert(result == Right(expected.map(_.result)))
       assert(result == Right(decide(facts, false)))
-      assert(partial.evaluateSingle(facts).output.map(_.map(_.decision)) == Right(decide(facts, false)))
+      assert(partialTable.evaluateSingle(facts).output.map(_.map(_.decision)) == Right(decide(facts, false)))
       assert(overlapping.evaluateSingle(facts).output.isLeft == muted)
-      assert(evaluate[Fact, Id, Cached, Option[Boolean]](original)(reader(facts)) == result)
+      assert(evaluate[Fact, Id, Annotated, Option[Boolean]](original)(reader(facts)) == result)
 
       val revised = run(updated)(reader(facts))
       assert(revised == Right(decide(facts, true)))
-      assert(extended.evaluateSingle(facts).output.map(_.map(_.decision)) == Right(decide(facts, true)))
+      assert(extendedTable.evaluateSingle(facts).output.map(_.map(_.decision)) == Right(decide(facts, true)))
       if result == Right(None) then missing += 1
       if revised == Right(None) then stillMissing += 1
 
-      val (taken, traced) = run(program)(explain(reader(facts))).run
+      val (taken, traced) = run(partial)(explain(reader(facts))).run
       assert(traced == result)
-      assert(allRoutes.filter(_.steps.forall(agrees(_))) == Vector(Path(taken, expected.map(_.result))))
-      assert(evaluate[Fact, Id, Cached, Option[Boolean]](after)(reader(facts)) == revised)
+      assert(allPaths.filter(_.steps.forall(agrees(_))) == Vector(Path(taken, expected.map(_.result))))
+      assert(evaluate[Fact, Id, Annotated, Option[Boolean]](after)(reader(facts)) == revised)
       snapshots += 1
 
     assert((snapshots, missing, stillMissing) == (64, 10, 6))

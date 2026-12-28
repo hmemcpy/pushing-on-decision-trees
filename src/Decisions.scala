@@ -83,16 +83,16 @@ object Decisions:
   // --- Explicit trees and Droste instances ---
 
   type Tree[Q[_], A] = Free[[R] =>> Branch[Q, R], A]
-  type View[Q[_], A, R] = Either[A, Branch[Q, R]]
-  type Policy[Q[_], A] = Tree[Q, Option[A]]
+  type Layer[Q[_], A, R] = Either[A, Branch[Q, R]]
+  type PartialTree[Q[_], A] = Tree[Q, Option[A]]
 
-  given viewTraverse[Q[_], A]: Traverse[[R] =>> View[Q, A, R]] =
+  given layerTraverse[Q[_], A]: Traverse[[R] =>> Layer[Q, A, R]] =
     Traverse[[R] =>> Either[A, R]].compose[[R] =>> Branch[Q, R]]
 
-  given treeProject[Q[_], A]: Project[[R] =>> View[Q, A, R], Tree[Q, A]] with
+  given treeProject[Q[_], A]: Project[[R] =>> Layer[Q, A, R], Tree[Q, A]] with
     def coalgebra = Coalgebra(tree => tree.resume.swap)
 
-  given treeEmbed[Q[_], A]: Embed[[R] =>> View[Q, A, R], Tree[Q, A]] with
+  given treeEmbed[Q[_], A]: Embed[[R] =>> Layer[Q, A, R], Tree[Q, A]] with
     def algebra = Algebra {
       case Left(a) => Free.pure(a)
       case Right(b) => Free.roll[[R] =>> Branch[Q, R], A](b)
@@ -115,7 +115,7 @@ object Decisions:
     Free.defer[[R] =>> Branch[Q, R], A](script.foldMap(branch[Q]))
 
   /** Strict fold over an explicit tree; expects an in-domain answer at every node. */
-  def select[Q[_], A](ask: Q ~> Id): Algebra[[X] =>> View[Q, A, X], A] = Algebra {
+  def select[Q[_], A](ask: Q ~> Id): Algebra[[X] =>> Layer[Q, A, X], A] = Algebra {
     case Left(a) => a
     case Right(b) =>
       val answer = ask(b.question)
@@ -130,7 +130,7 @@ object Decisions:
     * the interpreter supplies a value outside a node's declared domain.
     */
   def evaluate[Q[_], F[_]: Monad, T, A](tree: T)(ask: Q ~> F)
-      (using p: Project[[R] =>> View[Q, A, R], T]): F[Either[InvalidAnswer[Q], A]] =
+      (using p: Project[[R] =>> Layer[Q, A, R], T]): F[Either[InvalidAnswer[Q], A]] =
     Monad[F].tailRecM[T, Either[InvalidAnswer[Q], A]](tree) { node =>
       p.coalgebra(node) match
         case Left(a) => Monad[F].pure(Right(Right(a)))
@@ -151,10 +151,10 @@ object Decisions:
   // enums and schema fields). For open indexed families, require type-equality evidence (see Haskell port).
   def insert[Q[_], A, T](tree: T, path: Path[Q, A])(
       using space: Q ~> Finite,
-      p: Project[[R] =>> View[Q, Option[A], R], T],
-      e: Embed[[R] =>> View[Q, Option[A], R], T]
+      p: Project[[R] =>> Layer[Q, Option[A], R], T],
+      e: Embed[[R] =>> Layer[Q, Option[A], R], T]
   ): Either[Error, T] =
-    type L[R] = View[Q, Option[A], R]
+    type L[R] = Layer[Q, Option[A], R]
     type Steps = List[Step[Q, ?]]
 
     def descend(b: Branch[Q, T], first: Step[Q, ?], tail: Steps)
@@ -181,18 +181,18 @@ object Decisions:
 
   def compose[Q[_], A, T](paths: Vector[Path[Q, A]])(
       using space: Q ~> Finite,
-      p: Project[[R] =>> View[Q, Option[A], R], T],
-      e: Embed[[R] =>> View[Q, Option[A], R], T]
+      p: Project[[R] =>> Layer[Q, Option[A], R], T],
+      e: Embed[[R] =>> Layer[Q, Option[A], R], T]
   ): Either[Error, T] =
     val empty = e.algebra(Left(None))
     paths.foldLeftM(empty)((tree, path) => insert(tree, path))
 
-  def routes[Q[_], A](tree: Policy[Q, A]): Vector[Path[Q, A]] =
+  def pathsOf[Q[_], A](tree: PartialTree[Q, A]): Vector[Path[Q, A]] =
     cata(tree)(collectPaths[Q, Option[A], A](_.toVector))
 
   /** Fold any tree (plain or annotated) into paths, projecting each leaf via `leaf`. */
-  def collectPaths[Q[_], V, A](leaf: V => Vector[A]): Algebra[[R] =>> View[Q, V, R], Vector[Path[Q, A]]] =
-    type L[R] = View[Q, V, R]
+  def collectPaths[Q[_], V, A](leaf: V => Vector[A]): Algebra[[R] =>> Layer[Q, V, R], Vector[Path[Q, A]]] =
+    type L[R] = Layer[Q, V, R]
     Algebra[L, Vector[Path[Q, A]]] {
       case Left(value) => leaf(value).map(a => Path(Vector.empty, a))
       case Right(b) => b.edges.flatMap { (answer, paths) =>

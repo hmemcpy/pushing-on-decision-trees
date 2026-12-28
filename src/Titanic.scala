@@ -55,7 +55,7 @@ object Titanic:
   case class Prediction(label: Label, counts: Counts)
 
   type Model = Tree[Question, Prediction]
-  type L[R] = View[Question, Prediction, R]
+  type L[R] = Layer[Question, Prediction, R]
 
   val questions: Vector[Question[?]] = schema.all
 

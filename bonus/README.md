@@ -1,12 +1,12 @@
 # One more thing
 
-[Back to the main example](../README.md) · [Scala source](Refactorings.scala) · [Haskell port](../haskell/README.md)
+[Back to the main example](../README.md) · [Scala source](BonusSchemes.scala) · [Haskell port](../haskell/README.md)
 
 Wait - why did we invent `Edit` in the main walkthrough? Isn't there already a recursion scheme for reusing untouched subtrees?
 
 As it turns out, there are several. The real question isn't whether you *can* reuse a subtree, it's *when* you find out you can. Let's try three classic schemes on the exact same Titanic pruning pass and see where each one shines (and where it hits a wall). Then we'll circle back to Slack for one more problem that needs two folds working together.
 
-Run `scala-cli run . -- --bonus` from the repository root. All four schemes in [Refactorings.scala](Refactorings.scala) are built out of the exact same `cata` and `hylo` we already have.
+Run `scala-cli run . -- --bonus` from the repository root. All four schemes in [BonusSchemes.scala](BonusSchemes.scala) are built out of the exact same `cata` and `hylo` we already have.
 
 ## If we need the old child, why not just keep it?
 
@@ -17,7 +17,7 @@ Suppose we've already pruned the children of a node. For each child, we want eit
 // para    F[(T, A)] => A
 ```
 
-That's a *paramorphism*. To build one, use `F[(T, R)]` as the layer: project the tree, duplicate each child, keep one copy intact, and recurse into the other. In [`bottomUp`](Refactorings.scala), we lean on both halves of that pair for two very different reasons:
+That's a *paramorphism*. To build one, use `F[(T, R)]` as the layer: project the tree, duplicate each child, keep one copy intact, and recurse into the other. In [`bottomUp`](BonusSchemes.scala), we lean on both halves of that pair for two very different reasons:
 
 ```scala
 // Calculate this node's cost from the original children.
@@ -69,7 +69,7 @@ val byNode = elgot[L, Annotated, Annotated](tree) { t =>
 }(costEmbed.algebra)
 ```
 
-Turning that into a `hylo` takes three lines: use `Either[A, F[R]]` as the layer functor, fold `Left` with `identity`, and fold `Right` with our ordinary `F[A] => A` algebra. That's literally the entire [Elgot implementation](Refactorings.scala). (The [Haskell version](../haskell/src/Decisions.hs) pulls `elgot` straight out of `recursion-schemes`.)
+Turning that into a `hylo` takes three lines: use `Either[A, F[R]]` as the layer functor, fold `Left` with `identity`, and fold `Right` with our ordinary `F[A] => A` algebra. That's literally the entire [Elgot implementation](BonusSchemes.scala). (The [Haskell version](../haskell/src/Decisions.hs) pulls `elgot` straight out of `recursion-schemes`.)
 
 For Titanic pruning, `elgot` is clean and direct - the cached `minAlpha` tells us upfront whether there's any work left in a subtree. Slack insertion is trickier: you might walk all the way down to a leaf before discovering you're re-inserting an identical path, and you *still* want the original root back untouched. That bottom-up `Option[T]` signal is what [`Edit`](../src/Schemes.scala) buys us.
 
@@ -92,7 +92,7 @@ zygo[L, Model, Stats, Int](tree)(statistics) {
 
 That gives us `16` (`1 + 3 + 3 + 4 + 5`). Holes contribute zero. (This weights every covered path equally; for real expected latency you'd weight each path by how often traffic actually hits it.)
 
-That's a *zygomorphism*: a main fold that gets to read the results of an auxiliary fold at every step. In [Refactorings.scala](Refactorings.scala), it's just a single `cata` whose carrier is `(B, A)` - the auxiliary algebra sees only the `B`s, the main algebra sees both, and unlike `para` we don't have to keep the original child subtree around.
+That's a *zygomorphism*: a main fold that gets to read the results of an auxiliary fold at every step. In [BonusSchemes.scala](BonusSchemes.scala), it's just a single `cata` whose carrier is `(B, A)` - the auxiliary algebra sees only the `B`s, the main algebra sees both, and unlike `para` we don't have to keep the original child subtree around.
 
 ## A few things to try
 

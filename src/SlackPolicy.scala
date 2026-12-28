@@ -9,7 +9,7 @@ import Slack.{Facts, Fact, Preference, q, reader, fields}
 import Slack.given
 
 /** From a Boolean function to an expression AST, Free program, tagless final policy, and explicit tree. */
-object FromSlack:
+object SlackPolicy:
 
   // --- Plain function and Boolean expression ---
 
@@ -18,11 +18,11 @@ object FromSlack:
       (f.preference == Preference.Everything || f.directMessage || f.mention)
 
   type E = Expr[Test[Fact, ?]]
-  def atom(question: Fact[Boolean]): E = variable(Test(question, identity))
+  def flag(question: Fact[Boolean]): E = variable(Test(question, identity))
 
-  lazy val available = !atom(q.muted) && (!atom(q.dnd) || atom(q.overrideDnD))
+  lazy val available = !flag(q.muted) && (!flag(q.dnd) || flag(q.overrideDnD))
   lazy val everything: E = variable(Test(q.preference, _ == Preference.Everything))
-  lazy val relevant = everything || atom(q.directMessage) || atom(q.mention)
+  lazy val relevant = everything || flag(q.directMessage) || flag(q.mention)
   lazy val notifications = available && relevant
 
   // --- Free program and tagless final encoding ---
@@ -56,7 +56,7 @@ object FromSlack:
 
   import Stage.*
 
-  type L[R] = View[Fact, Boolean, R]
+  type L[R] = Layer[Fact, Boolean, R]
   type Model = Decisions.Tree[Fact, Boolean]
 
   lazy val next = Coalgebra[L, Stage] {
@@ -76,15 +76,15 @@ object FromSlack:
     // 1. All representations produce the exact same 10-path decision tree and question order.
     val tree = ana[L, Stage, Model](Start)(next)
     val explicit = tabulate(program)
-    val paths = routes(tree.map(Option(_)))
+    val paths = pathsOf(tree.map(Option(_)))
     val viaExpr = interpret(notifications)(branch[Fact])
     val directTree = policy(fields(branch[Fact]))
     val roundTrip = fromProgram(fields(Free.liftK[Fact]))
     val reified = policy(fields(Free.liftK[Fact]))
     for candidate <- Vector(explicit, viaExpr, directTree, tabulate(roundTrip), tabulate(reified)) do
-      assert(routes(candidate.map(Option(_))) == paths)
+      assert(pathsOf(candidate.map(Option(_))) == paths)
     assert(paths.size == 10)
-    val table = Slack.table(paths)
+    val table = Slack.decisionTable(paths)
 
     // 2. Variable substitution (expression flatMap) and short-circuiting (program/policy flatMap).
     val named = variable("available") && variable("relevant")
@@ -93,12 +93,12 @@ object FromSlack:
       case "relevant"  => relevant
       case name => sys.error(name)
     }
-    assert(routes(interpret(expanded)(branch[Fact]).map(Option(_))) == paths)
+    assert(pathsOf(interpret(expanded)(branch[Fact]).map(Option(_))) == paths)
 
     val unexpected = new (Fact ~> Id):
       def apply[A](q: Fact[A]): A = sys.error(s"Unexpected question $q")
-    assert(!interpret(literal[Test[Fact, ?]](false) && atom(q.muted))(unexpected))
-    assert(interpret(literal[Test[Fact, ?]](true) || atom(q.mention))(unexpected))
+    assert(!interpret(literal[Test[Fact, ?]](false) && flag(q.muted))(unexpected))
+    assert(interpret(literal[Test[Fact, ?]](true) || flag(q.mention))(unexpected))
 
     // With a suspended effect (Eval), policy skips unused fields without forcing them.
     def failEval[A](name: String): Eval[A] = Eval.later(sys.error(s"Unexpected question $name"))

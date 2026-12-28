@@ -45,16 +45,16 @@ object Checks:
     assert(ask.foldMap(answer(2)) == 2 && run(tabulate(ask))(answer(2)).isLeft)
 
     val path = Path(Vector[Step[Probe, ?]](Step(Probe.Number, 0)), "covered")
-    val tree = compose[Probe, String, Policy[Probe, String]](Vector(path)).toOption.get
+    val tree = compose[Probe, String, PartialTree[Probe, String]](Vector(path)).toOption.get
     assert(run(tree)(answer(0)) == Right(Some("covered")))
     assert(run(tree)(answer(1)) == Right(None))
     assert(run(tree)(answer(2)).isLeft)
     assert(Branch.checked(Probe.Number, Vector(0 -> 1, 2 -> 3)) == Left(Error.OutsideDomain))
-    assert(compose[Probe, Int, Policy[Probe, Int]](Vector(Path(Vector[Step[Probe, ?]](Step(Probe.Number, 2)), 1))).isLeft)
-    assert(compose[Probe, Int, Policy[Probe, Int]](Vector.empty).exists(t => run(t)(answer(0)) == Right(None)))
+    assert(compose[Probe, Int, PartialTree[Probe, Int]](Vector(Path(Vector[Step[Probe, ?]](Step(Probe.Number, 2)), 1))).isLeft)
+    assert(compose[Probe, Int, PartialTree[Probe, Int]](Vector.empty).exists(t => run(t)(answer(0)) == Right(None)))
 
   def deep(depth: Int): Unit =
-    type L[R] = View[Probe, Int, R]
+    type L[R] = Layer[Probe, Int, R]
     type T = Tree[Probe, Int]
 
     val grow = Coalgebra[L, Int] { n =>
@@ -96,15 +96,15 @@ object Checks:
 
     // 3. Deep policy composition, idempotent re-insertion, and path recovery.
     val path = Path(Vector.fill[Step[Probe, ?]](depth)(Step(Probe.Number, 0)), 7)
-    val policy = compose[Probe, Int, Policy[Probe, Int]](Vector(path)).toOption.get
+    val policy = compose[Probe, Int, PartialTree[Probe, Int]](Vector(path)).toOption.get
     assert(run(policy)(answer(0)) == Right(Some(7)))
     assert(insert(policy, path).exists(_ eq policy))
-    assert(routes(policy) == Vector(path))
+    assert(pathsOf(policy) == Vector(path))
     println(s"Depth $depth: ana, cata, annotation, hylo, lazy/eager evaluation, insertion, no-op and path recovery passed.")
 
 @main def verifyAllDecisionTrees(args: String*): Unit =
   if args.contains("--play") then Akinator.play().unsafeRunSync()
-  else if args.contains("--bonus") then Refactorings.check()
+  else if args.contains("--bonus") then BonusSchemes.check()
   else
     Checks.laws()
     if args.contains("--tables") then
@@ -112,9 +112,9 @@ object Checks:
       println("### Slack (first match)\n")
       println(MarkdownRenderer.render(Slack.ordered))
       println("\n### Slack (five disjoint paths)\n")
-      println(MarkdownRenderer.render(Slack.table(Decisions.routes(Slack.program))))
+      println(MarkdownRenderer.render(Slack.decisionTable(Decisions.pathsOf(Slack.partial))))
       println()
-    FromSlack.check()
+    SlackPolicy.check()
     Slack.check()
     Akinator.check()
     Titanic.check("titanic-features.csv", checkFixture = true, showTable = args.contains("--tables"))

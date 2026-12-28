@@ -101,7 +101,7 @@ object Akinator:
       Information.gain(Distribution.checked(joint))
 
   val initial = Game(Distribution.checked(profiles.map(_ -> 1.0)), Attribute.values.toVector)
-  type L[R] = View[Question, Guess, R]
+  type L[R] = Layer[Question, Guess, R]
   type Program[R] = Free[Question, R]
 
   def step(game: Game): Program[Either[Game, Guess]] =
@@ -193,7 +193,7 @@ object Akinator:
     assert(root.resume.left.toOption.exists(_.edges.size == 3) && expansions == 1)
 
     val total = cata(tree)(size)
-    val allGuessPaths = routes(tree.map(Option(_)))
+    val allGuessPaths = pathsOf(tree.map(Option(_)))
     assert(allGuessPaths.forall(p => p.steps.map(_.question).distinct.size == p.steps.size))
     assert(allGuessPaths.forall(p => p.result.confidence.isFinite && p.result.confidence <= 1.0))
     assert(total == 1 + (allGuessPaths.size - 1) / 2 * 3)

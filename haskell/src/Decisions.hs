@@ -1,8 +1,8 @@
 module Decisions
   ( Branch, Tree, Layer, Store(..), plain, cached, summary, fork, leaf, branch
   , Trace(..), explain
-  , interpret, evaluate, answerWith, Plan(..), edit, Step(..), Path(..)
-  , Conflict(..), insert, compose, collectPaths, routes, assertThat
+  , interpret, evaluate, answerWith, Edit(..), edit, Step(..), Path(..)
+  , Conflict(..), insert, compose, collectPaths, pathsOf, assertThat
   ) where
 
 import Control.Comonad.Cofree (Cofree((:<)))
@@ -79,11 +79,11 @@ evaluate store ask = hylo (interpret ask) (expose store)
 answerWith :: Store (Layer q a) t -> (forall x. q x -> x) -> t -> a
 answerWith store ask = runIdentity . evaluate store (\q -> Identity (ask q))
 
-data Plan f t s = Keep | Replace (f t) | Descend (f (t, Maybe s))
+data Edit f t s = Keep | Replace (f t) | Descend (f (t, Maybe s))
 
 -- The outer Either is elgot's stop/continue choice. The result carries
 -- a domain error, an unchanged subtree, or a replacement.
-edit :: Traversable f => (f t -> t) -> (t -> s -> Either e (Plan f t s))
+edit :: Traversable f => (f t -> t) -> (t -> s -> Either e (Edit f t s))
      -> t -> s -> Either e (Maybe t)
 edit roll plan root seed = elgot join step (Just (root,seed))
   where
@@ -120,7 +120,7 @@ insert :: forall q a t. (TestEquality q, Eq a)
 insert store root (Path steps result) =
   fromMaybe root <$> edit (build store) plan root steps
   where
-    plan :: t -> [Step q] -> Either Conflict (Plan (Layer q (Maybe a)) t [Step q])
+    plan :: t -> [Step q] -> Either Conflict (Edit (Layer q (Maybe a)) t [Step q])
     plan old rest = case (expose store old, rest) of
       (F.Pure Nothing, []) -> Right (Replace (leaf (Just result)))
       (F.Pure Nothing, (q :-> x):ss) ->
@@ -146,8 +146,8 @@ collectPaths store leafVal = hylo collect (expose store)
     collect (F.Free (Ask q edges)) =
       [Path ((q :-> x):ss) a | (x,ps) <- M.toList edges, Path ss a <- ps]
 
-routes :: Store (Layer q (Maybe a)) t -> t -> [Path q a]
-routes store = collectPaths store maybeToList
+pathsOf :: Store (Layer q (Maybe a)) t -> t -> [Path q a]
+pathsOf store = collectPaths store maybeToList
 
 assertThat :: String -> Bool -> IO ()
 assertThat name ok = unless ok (fail name)

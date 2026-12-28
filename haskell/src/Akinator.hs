@@ -1,4 +1,4 @@
-module Guessing where
+module Akinator where
 
 import Control.Monad (forM_)
 import qualified Control.Monad.Trans.Free as F

@@ -223,10 +223,10 @@ check showTables = do
       compareOrder ps = let raw = ok (compose plain ps)
                             annotated = ok (compose policyStore ps)
                         in results plain raw == results policyStore annotated
-                        && length (routes plain raw) == length ps
+                        && length (pathsOf plain raw) == length ps
       orders = concatMap permutations (subsequences paths)
-      partialTable  = ok (toTable (routes policyStore before))
-      extendedTable = ok (toTable (routes policyStore after))
+      partialTable  = ok (toTable (pathsOf policyStore before))
+      extendedTable = ok (toTable (pathsOf policyStore after))
       overlapTable  = ok (toTable (paths ++ take 1 paths))
       repeatedPath  = Path [Muted :-> True, Muted :-> True] False
   assertThat "orders" (length orders == 326 && all compareOrder orders)

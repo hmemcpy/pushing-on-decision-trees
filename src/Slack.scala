@@ -84,13 +84,6 @@ object Slack:
         Right(choices(head.question)(a => Option.when(a == head.answer)(tail)))
     }
 
-  def decideWith(ask: Fact ~> Id): Algebra[L, Option[Boolean]] = Algebra {
-    case Left(result) => result
-    case Right(b) =>
-      val answer = ask(b.question)
-      b.edges.find(_._1 == answer).get._2 // closed enums, exhaustive edges
-  }
-
   def check(): Unit =
     val seed: Cursor = Some(dndPath.steps.toList)
     val grow = follow(dndPath)
@@ -169,7 +162,7 @@ object Slack:
       mention <- List(false, true)
     do
       val facts = Facts(pref, muted, dnd, overrideDnD, mention)
-      val alg = decideWith(reader(facts))
+      val alg = select[Fact, Option[Boolean]](reader(facts))
       val expectedOne = Option.when(!muted && dnd && !overrideDnD)(false)
       assert(cata(one)(alg) == expectedOne && hylo(seed)(grow)(alg) == expectedOne)
       def agrees[X](s: Step[Fact, X]): Boolean = facts.answer(s.question) == s.answer
@@ -189,6 +182,8 @@ object Slack:
           WriterT[Id, Vector[Step[Fact, ?]], X]((Vector(Step(q, a)), a))
       val (taken, traced) = run(program)(trace).run
       assert(traced == result)
+      val why = explain[Fact, Option[Boolean]](reader(facts))
+      assert(result.map(a => Path(taken, a)) == Right(cata(program)(why)))
       expected.foreach(p => assert(taken == p.steps))
       assert(evaluate[Fact, Id, Cached, Option[Boolean]](after)(reader(facts)) == revised)
       snapshots += 1

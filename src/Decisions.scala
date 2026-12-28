@@ -1,4 +1,4 @@
-import cats.{Applicative, Eval, Foldable, Monad, Traverse, ~>}
+import cats.{Applicative, Eval, Foldable, Id, Monad, Traverse, ~>}
 import cats.free.Free
 import cats.syntax.all.*
 import higherkindness.droste.{Algebra, Coalgebra, Embed, Project}
@@ -89,6 +89,30 @@ object Decisions:
         def apply[X](q: Q[X]): B[X] = choices(q)(identity)
       )
     )
+
+  /** Fold the selected path from the leaf back to the root. As a strict algebra
+    * this requires a pure answer in the declared domain at every node.
+    * Use run for effectful answers or checked single-path evaluation.
+    */
+  def pathAlgebra[Q[_], A, R](ask: Q ~> Id)(leaf: A => R)(
+      prepend: (Step[Q, ?], R) => R
+  ): Algebra[[X] =>> View[Q, A, X], R] = Algebra {
+    case Left(a) => leaf(a)
+    case Right(b) =>
+      val answer = ask(b.question)
+      val (_, child) = b.edges.find(_._1 == answer).getOrElse {
+        throw new IllegalArgumentException("Answer outside the branch's declared domain")
+      }
+      prepend(Step(b.question, answer), child)
+  }
+
+  def select[Q[_], A](ask: Q ~> Id): Algebra[[X] =>> View[Q, A, X], A] =
+    pathAlgebra[Q, A, A](ask)(identity)((_, child) => child)
+
+  def explain[Q[_], A](ask: Q ~> Id): Algebra[[X] =>> View[Q, A, X], Path[Q, A]] =
+    pathAlgebra[Q, A, Path[Q, A]](ask)(a => Path(Vector.empty, a)) { (step, child) =>
+      child.copy(steps = step +: child.steps)
+    }
 
   final case class InvalidAnswer[Q[_]](step: Step[Q, ?])
 

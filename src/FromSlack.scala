@@ -1,7 +1,7 @@
 import cats.{Id, ~>}
 import cats.data.WriterT
 import cats.free.Free
-import higherkindness.droste.{Algebra, Coalgebra}
+import higherkindness.droste.Coalgebra
 import Decisions.*, Decisions.given
 import Schemes.*
 import Slack.{Facts, Fact, Preference}
@@ -62,21 +62,6 @@ object FromSlack:
     case Finish(result) => Left(result)
   }
 
-  def select(ask: Fact ~> Id): Algebra[L, Boolean] = Algebra {
-    case Left(result) => result
-    case Right(b) =>
-      val answer = ask(b.question)
-      b.edges.find(_._1 == answer).get._2
-  }
-
-  def explain(ask: Fact ~> Id): Algebra[L, Path[Fact, Boolean]] = Algebra {
-    case Left(result) => Path(Vector.empty, result)
-    case Right(b) =>
-      val answer = ask(b.question)
-      val child = b.edges.find(_._1 == answer).get._2
-      child.copy(steps = Step(b.question, answer) +: child.steps)
-  }
-
   def check(): Unit =
     val tree = ana[L, Stage, Model](Start)(next)
     val explicit = tabulate(program)
@@ -91,7 +76,7 @@ object FromSlack:
       val facts = Facts(pref, muted, dnd, overrideDnD, mention)
       val expected = !muted && (!dnd || overrideDnD) && (pref == Preference.Everything || mention)
       val ask = Slack.reader(facts)
-      val alg = select(ask)
+      val alg = select[Fact, Boolean](ask)
       assert(choose(notifications)(ask) == expected)
       assert(program.foldMap(ask) == expected)
       assert(run(explicit)(ask) == Right(expected))
@@ -109,7 +94,8 @@ object FromSlack:
       val (steps, decision) = program.foldMap(trace).run
       val explanation = Path(steps, decision)
       assert(explanation.result == expected)
-      assert(cata(tree)(explain(ask)) == explanation)
-      assert(cata(explicit)(explain(ask)) == explanation)
-      assert(hylo(Start)(next)(explain(ask)) == explanation)
+      val why = explain[Fact, Boolean](ask)
+      assert(cata(tree)(why) == explanation)
+      assert(cata(explicit)(why) == explanation)
+      assert(hylo(Start)(next)(why) == explanation)
     println("Slack warm-up: direct recursion, Free, tabulation, ana + cata, hylo and a single-path walk agree on all 32 inputs; explanations match the recorded paths.")

@@ -369,16 +369,38 @@ final case class Step[Q[_], X](question: Q[X], answer: X)
 final case class Path[Q[_], A](steps: Vector[Step[Q, ?]], result: A)
 ```
 
-A step keeps a question paired with its correctly typed answer. At a leaf, the remaining path is empty. At a question, select the child's explanation and prepend the step that got me there.
+A step pairs a question with an answer of the right type. Look at the branch in `select` again. I'd do exactly the same thing here - ask the question and pick the corresponding child. Only this time I'd like to keep the step that got me there.
+
+Suppose I already had the path. How would I accumulate something along it?
 
 ```scala
-def explain(ask: Fact ~> Id): Algebra[L, Path[Fact, Boolean]] = Algebra {
-  case Left(result) => Path(Vector.empty, result)
+path.steps.foldRight(leaf(path.result))(prepend)
+```
+
+The leaf gives me a starting value of type `R`. Each step tells me how to turn the `R` I got from the rest of the path into another `R`. Which is rather convenient, since the fold over the tree has already done the recursive calls for me!
+
+```scala
+def pathAlgebra[Q[_], A, R](ask: Q ~> Id)(leaf: A => R)(
+    prepend: (Step[Q, ?], R) => R
+): Algebra[[X] =>> View[Q, A, X], R] = Algebra {
+  case Left(a) => leaf(a)
   case Right(b) =>
     val answer = ask(b.question)
     val child = b.edges.find(_._1 == answer).get._2
-    child.copy(steps = Step(b.question, answer) +: child.steps)
+    prepend(Step(b.question, answer), child)
 }
+```
+
+For the original decision, just return the Boolean and ignore the steps. For the explanation, start with an empty path and prepend each step on the way back up.
+
+```scala
+def select(ask: Fact ~> Id): Algebra[L, Boolean] =
+  pathAlgebra[Fact, Boolean, Boolean](ask)(identity)((_, child) => child)
+
+def explain(ask: Fact ~> Id): Algebra[L, Path[Fact, Boolean]] =
+  pathAlgebra[Fact, Boolean, Path[Fact, Boolean]](ask)(a => Path(Vector.empty, a)) {
+    (step, child) => child.copy(steps = step +: child.steps)
+  }
 
 val explanation = cata(tree)(explain(ask))
 // Path(Vector(Step(Muted,false), Step(InDnD,true), Step(DnDOverride,false)), false)
@@ -386,9 +408,9 @@ val explanation = cata(tree)(explain(ask))
 assert(hylo(Start)(next)(explain(ask)) == explanation)
 ```
 
-There's my answer - DnD was on and there was no override. Same tree, same recursion, different algebra. No need to encode the suppression reason in the leaf.
+There's my answer - DnD was on and there was no override. The leaf still contains just `false`.
 
-There is one semantic distinction worth keeping in mind. `choose` asks the questions along a single path. The fold selects an outcome from a layer whose children have already been interpreted. For Slack that makes no difference - the facts are already known. Would it still be true if I had to ask a person?
+One subtlety. The result describes the selected path, but the strict fold interprets *all* the children before selecting one. The answers have to be pure and in the declared domain at every node. That's easy for Slack. What happens if I have to ask a person?
 
 ## Is your character a musician?
 
@@ -595,6 +617,8 @@ The original `Tree` required a `Boolean` at every leaf. Fortunately we abstracte
 type Policy[Q[_], A] = Tree[Q, Option[A]]
 type Model = Policy[Fact, Boolean]
 ```
+
+The same `pathAlgebra` works here with `Option[Boolean]` as the leaf type. Even when a path ends in `None`, I can still explain how I got there.
 
 Remember the path we got from `explain`? Rather than use a path as the *result* of the fold, let's use it as input to the construction of a tree. Here's the DnD path written down.
 

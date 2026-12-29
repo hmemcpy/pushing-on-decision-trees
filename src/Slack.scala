@@ -63,21 +63,18 @@ object Slack:
 
   val overridePath = inDnD ~ q.overrideDnD(true) ~ sendEverything
 
-  lazy val policy = Policy.checked(paths).fold(e => sys.error(e.toString), identity)
-  lazy val leaves = policy.traces
+  lazy val program = Policy.checked(paths).fold(e => sys.error(e.toString), identity)
+  lazy val leaves = program.traces
   private def coveredRules(rows: Vector[Path[Fact, Option[Boolean]]]): Vector[Rule] =
     rows.collect { case Path(steps, Some(b)) => Path(steps, b) }
   lazy val covered = coveredRules(leaves)
   lazy val table = decisionTable(covered)
 
-  // Defer every answer. The same policy can now be replayed with foldMap.
-  lazy val program = policy.decide(Free.liftK[Fact])
-
   // --- Incremental edits and coverage annotations (bonus) ---
 
   type L[R] = Layer[Fact, Option[Boolean], R]
   type Model = PartialTree[Fact, Boolean]
-  lazy val partial: Model = policy.decide(branch[Fact])
+  lazy val partial: Model = tabulate(program)
 
   // Counts tree leaves; one missing leaf can represent multiple input contexts.
   case class Stats(questions: Int, covered: Int, missing: Int)
@@ -94,29 +91,7 @@ object Slack:
   given statsEmbed: Embed[L, Annotated] = cachedEmbed(statistics)
   lazy val annotated = compose[Fact, Boolean, Annotated](paths).toOption.get
 
-  private def checkBind(): Unit =
-    import Policy.Fixed.{ask, flatMap, leaf}
-    import Policy.given
-    import higherkindness.droste.scheme
-    import higherkindness.droste.data.Fix
-
-    // Compare every question and answer, including the paths ending in None.
-    def pathsOfFixed[A](t: Policy.Fixed.Tree[Fact, A]) =
-      val fold: Policy.Fixed.Tree[Fact, A] => Trace[Fact, Vector][A] =
-        scheme.cata(Policy.interpret[Fact, Trace[Fact, Vector], A](explain(answers[Fact])))
-      fold(t).run.map((steps, result) => Path(steps, result))
-
-    val rebuilt = Fix.un(policy.tree) match
-      case Policy.TreeF.Node(question, next) => ask(question).flatMap(next)
-      case Policy.TreeF.Leaf(_) => sys.error("Expected the muted question")
-    assert(pathsOfFixed(rebuilt) == leaves)
-
-    // Change the result type at every depth without changing the paths.
-    val covered = policy.tree.flatMap(decision => leaf(decision.isDefined))
-    assert(pathsOfFixed(covered) == leaves.map(p => Path(p.steps, p.result.isDefined)))
-
   def check(): Unit =
-    checkBind()
     // Prefixes concatenate in question order. A finished rule keeps its outcome.
     val a = q.muted(false)
     val b = q.dnd(true)
@@ -206,7 +181,6 @@ object Slack:
       for order <- subset.permutations do
         val batch = Policy.checked(order).toOption.get
         assert(batch.traces == leaves)
-        assert(batch.fold(explain(answers[Fact])).run == leaves.map(p => p.steps -> p.result))
         val cached = compose[Fact, Boolean, Annotated](order).toOption.get
         assert(equivalent(cached, expected))
         orders += 1
@@ -214,15 +188,13 @@ object Slack:
 
     // 5. Compare against direct path matching, independently of the tree builder.
     val extended = Policy.checked(paths :+ additional).toOption.get
-    val extendedProgram = extended.decide(Free.liftK[Fact])
     val extendedLeaves = extended.traces
     assert(extendedLeaves == pathsToLeaves(updated))
-    for (p, deferred) <- List(policy -> program, extended -> extendedProgram) do
-      val all = explain(answers[Fact])
-      assert(p.decide(all).run == deferred.foldMap(all).run)
-      assert(p.fold(Free.liftK[Fact]).foldMap(all).run == deferred.foldMap(all).run)
-      assert(p.decide(answers[Fact]) == p.traces.map(_.result))
-      assert(pathsToLeaves(tabulate(deferred)) == p.traces)
+    for p <- List(program, extended) do
+      // Reify the final encoding again. Compare all paths, including holes.
+      assert(p.foldMap(Free.liftK[Fact]).traces == p.traces)
+      assert(p.foldMap(answers[Fact]) == p.traces.map(_.result))
+      assert(p.map(_.isDefined).traces == p.traces.map(path => Path(path.steps, path.result.isDefined)))
     val partialTable = table
     val extendedTable = decisionTable(coveredRules(extendedLeaves))
     val overlapping = decisionTable(paths :+ mutedPath)
@@ -251,29 +223,26 @@ object Slack:
       val expected = matching(paths)
       val result = run(partial)(ask)
       assert(result == Right(expected))
-      assert(policy.fold(ask) == expected && policy.decide(ask) == expected && program.foldMap(ask) == expected)
+      assert(program.foldMap(ask) == expected)
       assert(partialTable.evaluateSingle(facts).output.map(_.map(_.decision)) == Right(expected))
       assert(overlapping.evaluateSingle(facts).output.isLeft == muted)
       assert(evaluate[Fact, Id, Annotated, Option[Boolean]](original)(ask) == result)
 
       val revised = run(updated)(ask)
       val wanted = matching(paths :+ additional)
-      assert(revised == Right(wanted) && extended.decide(ask) == wanted)
+      assert(revised == Right(wanted) && extended.foldMap(ask) == wanted)
       assert(extendedTable.evaluateSingle(facts).output.map(_.map(_.decision)) == Right(wanted))
       if expected.isEmpty then missing += 1
       if wanted.isEmpty then stillMissing += 1
 
       val log = explain(ask)
-      val (taken, traced) = policy.decide(log).run
-      assert(policy.fold(log).run == (taken, traced))
-      assert(program.foldMap(log).run == (taken, traced))
+      val (taken, traced) = program.foldMap(log).run
       assert(traced == expected)
       assert(traced.map(b => Path(taken, b)) == paths.find(_.steps.forall(agrees(_))))
-      assert(run(partial)(explain(ask)).run == (taken, result))
+      assert(run(partial)(log).run == (taken, result))
       assert(allPaths.filter(_.steps.forall(agrees(_))) == Vector(Path(taken, expected)))
-      val revisedTrace = extended.decide(log).run
-      assert(extended.fold(log).run == revisedTrace && extendedProgram.foldMap(log).run == revisedTrace)
-      assert(revisedTrace._2 == wanted)
+      val (newSteps, newResult) = extended.foldMap(log).run
+      assert(newResult == wanted && run(updated)(log).run == (newSteps, revised))
       assert(evaluate[Fact, Id, Annotated, Option[Boolean]](after)(ask) == revised)
       snapshots += 1
 

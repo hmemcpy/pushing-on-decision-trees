@@ -26,6 +26,10 @@ object Decisions:
     new (Q ~> Vector):
       def apply[X](q: Q[X]): Vector[X] = domain(q).values
 
+  extension [Q[_], A](program: Free[Q, A])
+    def traces(using Q ~> Finite): Vector[Path[Q, A]] =
+      program.foldMap(explain(answers[Q])).run.map((steps, result) => Path(steps, result))
+
   // --- Finite answer spaces and validated branches ---
 
   enum Error:

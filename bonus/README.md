@@ -15,13 +15,13 @@ type Fork[R] = Branch[Fact, R]
 type Decision = Option[Boolean]
 type Model = Free[Fork, Decision]
 
-val partial: Model = policy.decide(branch[Fact])
-assert(pathsToLeaves(partial) == policy.traces)
+val partial: Model = tabulate(program)
+assert(pathsToLeaves(partial) == program.traces)
 ```
 
-[`branch`](../src/Decisions.scala) uses the same `Finite` answers we used for enumeration. A `Branch` keeps the question and a `Vector[(X, R)]` of labelled children together. It knows how to `map` over the children. And what does `interpret` do with this little tree? It calls `flatMap(next)`, replacing each leaf with the rest of the policy. There's our leaf substitution from Act IV.
+[`branch`](../src/Decisions.scala) uses the same `Finite` answers we used for enumeration. A `Branch` keeps the question and a `Vector[(X, R)]` of labelled children together. It knows how to `map` over the children. And what does `program.foldMap(branch[Fact])` do with this little tree? It replaces each leaf with the rest of the policy. There's our leaf substitution from Act IV.
 
-If we've already got the deferred program, `tabulate(program)` does the same thing by interpreting it with `branch`. Either way we can now inspect a single layer.
+`tabulate` wraps that `foldMap` in `Free.defer`. We can now inspect a single layer.
 
 ```scala
 type L[R] = Either[Decision, Fork[R]]

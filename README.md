@@ -732,21 +732,21 @@ We can check this for all 64 inputs. Of course, if all I'd wanted was a decision
 
 And I finally know what to use as the seed.
 
-## Act IV. Can I decide later?
+## Act IV. Wait a minute...
 
-A small confession. We could already do that. I can hang on to `fixed` and fold it when I have the facts.
-
-But say I want to hand you a program you can stick in a `for` comprehension. You might want to ask another question if my policy comes back with `None`. I'd rather you didn't have to learn about my five rules, `TreeF` or Droste to do that.
-
-Look at the signature we ended up with.
+Have another look at the signature we ended up with.
 
 ```scala
 def decide[F[_]: Monad](ask: Question ~> F): F[Decision]
 ```
 
-So far every interpreter has supplied answers. What if, when asked a question, I simply *give you the question back*?
+I can give you this method and you can run my entire notification policy just by telling me how to answer a question in some `F`. As far as you're concerned, I might have implemented the whole thing with a bunch of nested `if`s. (I didn't. You were there.)
 
-Well, almost. If I give you `q.muted`, you'll also need to know what to do with the `Boolean` you get back. I need a way to say “ask this question”, a way to return a result and a way to say what happens next.
+Isn't this already a **tagless final** encoding of our program?
+
+And if this is the final encoding, what's the *initial* one?
+
+So far, when I asked whether I was muted, you gave me an answer. What if you gave me back the question itself, together with what to do once I have the answer?
 
 ### Squint a little
 
@@ -810,7 +810,7 @@ We've just rediscovered the **free monad**.
 
 ### One more interpreter
 
-I'll spare you my implementation of `tailRecM`. Cats already has `Free[Question, A]`, with `Free.pure` for `leaf` and `Free.liftF` for `ask`. There's even a natural transformation that lifts each question for us.
+Cats already has `Free[Question, A]`, with `Free.pure` for `leaf` and `Free.liftF` for `ask`. And `Free.liftK` lifts each question into a program. Can I pass *that* to `decide`?
 
 ```scala
 import cats.free.Free
@@ -828,7 +828,16 @@ I particularly like what happened here. We went to all this trouble to get rid o
 // Node(q, next) => Free.liftF(q).flatMap(next)
 ```
 
-There's the tree we just derived. And here's all you need to do with it.
+There's our initial encoding. Now look at the signature of `foldMap` on `program`, with the type parameters filled in.
+
+```scala
+def decide [F[_]: Monad](ask: Question ~> F): F[Decision]
+def foldMap[F[_]: Monad](ask: Question ~> F): F[Decision]
+```
+
+Oh, for crying out loud. I've implemented `foldMap` as well!
+
+Let's check. We went from the final encoding to the initial one with `decide(later)`. Going back should give us the same decision, the same explanation, even the same seven paths.
 
 ```scala
 assert(program.foldMap(read) == decide(read))
@@ -838,7 +847,37 @@ assert(program.foldMap(explain(answers)).run == leaves)
 
 ![Interpret the rules directly with the reader, or defer the questions with Free.liftK and supply the reader to foldMap later. Both reach Suppress.](docs/figures/defer.svg)
 
-In the runnable version, `policy` holds the checked rules and `Fact` is our question type. So the whole thing is `policy.decide(Free.liftK[Fact])`. We didn't have to teach the tree builder anything about `Free`.
+### How much of this can I delete?
+
+Quite a bit, as it happens. If I start with a `Free[Question, Decision]`, I can get rid of `interpret`, `decide` and my implementation of `flatMap`. I'm left with one small problem. How do I get from my five rules to a `Free` without using `decide` to build it?
+
+Remember the two piles? All I need from `grow` is one step. Either I'm done with a `Decision`, or I ask a question and get a smaller pile. Let's use `Right` for “done” and `Left` for “keep going”.
+
+```scala
+def step(remaining: Seed): Program[Either[Seed, Decision]] =
+  remaining.headOption match
+    case None => Free.pure(Right(None))
+    case Some(rule) => rule.steps.headOption match
+      case None => Free.pure(Right(Some(rule.result)))
+      case Some(first) =>
+        val groups = remaining.groupMap(_.steps.head)(r => r.copy(steps = r.steps.tail))
+        val q = first.question
+        Free.liftF(q).map(answer => Left(groups.getOrElse(Step(q, answer), Vector.empty)))
+```
+
+`Seed => Program[Either[Seed, Decision]]`. I know this one too. It's the argument to `tailRecM`.
+
+```scala
+val notifications: Program[Decision] =
+  Free.defer(Monad[Program].tailRecM(paths)(step))
+
+assert(notifications.foldMap(read) == Some(false))
+assert(notifications.foldMap(explain(answers)).run == leaves)
+```
+
+`Free.defer` puts off even the first split until we run the program. The next pile still depends on the answer to the current question. We never have to enumerate all the arrows just to find out that I'm muted.
+
+So where did `hylo` go? If all I want is an answer, `hylo(select(read), grow)` gets me there in one go. In the runnable version I chose to keep the program so I can run it again with a different interpreter. Cats takes care of the unfold with `tailRecM` and the fold with `foldMap`. All I had to supply was the bit that splits the pile and a way to answer the questions.
 
 ## Epilogue. What happened to `Fix`?
 
@@ -876,8 +915,8 @@ case class Step[Q[_], X](question: Q[X], answer: X)
 case class Path[Q[_], A](steps: Vector[Step[Q, ?]], result: A)
 type Rule = Path[Fact, Boolean]
 
-val checked = Policy.checked(paths)  // Either[Error, Policy[Fact, Boolean]]
-checked.map(_.decide(read))         // Right(Some(false))
+val checked = Policy.checked(paths)  // Either[Error, Free[Fact, Option[Boolean]]]
+checked.map(_.foldMap(read))        // Right(Some(false))
 ```
 
 Run these from the repository root with [Scala CLI](https://scala-cli.virtuslab.org/).
@@ -888,9 +927,11 @@ scala-cli run . -- --tables     # render the five rows as Markdown
 scala-cli run . -- --deep       # also exercise the finite tree machinery at depth 10,000
 ```
 
-Start with [the five rules](src/Slack.scala) and [the unfold and fold](src/Policy.scala). `Policy.Fixed` contains the `cata` derivation of `flatMap`. The Slack example uses Cats when it wants to defer the questions. The [selectors](src/Schema.scala), [tracing and tabulation](src/Decisions.scala), [annotations](src/Schemes.scala) and [table export](src/Tables.scala) are shared.
+Start with [the five rules](src/Slack.scala) and [the validation and one step of the unfold](src/Policy.scala). The little `tailRecM` loop lives in [`unfoldProgram`](src/Decisions.scala). It turns out [Akinator](src/Akinator.scala) and [Sudoku](bonus/Sudoku.md) use exactly the same loop.
 
-The `--deep` check exercises the finite branches from the bonus chapter. The direct `cata` and `hylo` on our six-field Slack policy use the call stack with strict interpreters such as `Id`.
+The [selectors](src/Schema.scala), [tracing and tabulation](src/Decisions.scala), [annotations](src/Schemes.scala) and [table export](src/Tables.scala) are shared.
+
+The `--deep` check exercises `unfoldProgram` and the finite branches from the bonus chapter. The direct `cata` and `hylo` in the walkthrough use the call stack with strict interpreters such as `Id`.
 
 The [interactive tree](docs/index.html) runs offline. To regenerate the figures and both trees from the Scala traces, run `scala-cli run . -- --traces | node docs/render.mjs`.
 

@@ -31,7 +31,7 @@ def step(state: String): Free[Question, Either[String, String]] =
       Free.liftF[Question, Char](Question.Pick(i, cs)).map(c => Left(state.updated(i, c)))
 ```
 
-That's Akinator again! Ask a question, update the state with the answer and carry on until we have a result. Abstract over the game, the questions and the result in [Akinator's little `tailRecM` loop](../src/Decisions.scala) and we can use it verbatim.
+There's that signature again! In Slack the seed was the remaining rules. Here it's the partially coloured map. [Akinator](../src/Akinator.scala) uses the remaining questions and the probabilities of the characters. All three share [the same little `tailRecM` loop](../src/Decisions.scala).
 
 ```scala
 def unfoldProgram[Q[_], S, A](seed: S)(

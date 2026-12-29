@@ -1,4 +1,4 @@
-import cats.{Id, Monad, ~>}
+import cats.{Id, ~>}
 import cats.free.Free
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
@@ -68,8 +68,6 @@ object Checks:
     def unused[A]: IO[A] = IO.raiseError(new AssertionError("Read past a muted channel"))
     val lookups = Facts[IO](unused, IO.pure(true), unused, unused, unused, unused)
     val read = reader(lookups)
-    assert(policy.fold(read).unsafeRunSync() == Some(false))
-    assert(policy.decide(read).unsafeRunSync() == Some(false))
     assert(program.foldMap(read).unsafeRunSync() == Some(false))
 
   def deep(depth: Int): Unit =
@@ -97,16 +95,14 @@ object Checks:
     var transitions = 0
     type Script[R] = Free[Probe, R]
     def lazyStep(n: Int): Script[Either[Int, Int]] =
+      if n == depth then seeds += 1
       if n <= 0 then Free.pure(Right(n))
       else Free.liftF[Probe, Int](Probe.Number).map { x =>
         transitions += 1
         Left(if x == 0 then n - 1 else -1)
       }
 
-    val lazyTree = tabulate(Free.defer[Probe, Int] {
-      seeds += 1
-      Monad[Script].tailRecM(depth)(lazyStep)
-    })
+    val lazyTree = tabulate(unfoldProgram(depth)(lazyStep))
     assert(seeds == 0 && transitions == 0)
     assert(run(lazyTree)(answer(0)) == Right(0))
     assert(seeds == 1 && transitions == depth)

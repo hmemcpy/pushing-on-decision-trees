@@ -1,12 +1,14 @@
 # Pushing on decision trees
 
-Nearly ten years ago I came across a diagram showing everything Slack checks before deciding whether to send a notification, and it immediately looked like a decision tree.
+Nearly ten years ago I came across a blog post from Slack engineering called [*Reducing Slack's memory footprint*](https://slack.engineering/reducing-slacks-memory-footprint/). It contained the famous flowchart showing how Slack decides whether to send the user a notification or not.
 
-Having watched Zainab Ali's talk on decision trees, the natural follow-up was: given some configuration or rules, unfold them into a tree (`ana`), fold that tree against a message and user settings into a decision (`cata`), and fuse the two into a single `hylo` when we only care about the answer.
+[![Slack’s flowchart for deciding whether to notify a user about a message, including muted channels, thread subscriptions, Do Not Disturb and notification preferences](https://d34u8crftukxnk.cloudfront.net/slackpress/prod/sites/7/0_PV_09olld6K1l8jQ.png)](https://d34u8crftukxnk.cloudfront.net/slackpress/prod/sites/7/0_PV_09olld6K1l8jQ.png)
 
-There, I've saved you the trouble of reading the rest of this README :)
+At the time, Scala and recursion schemes were all the rage, and I thought this particular problem could be solved by `unfold`ing a tree from a "seed" (Slack's state/config) and then `fold`ing it into a decision - send or suppress the notification.`.
 
-What held me up back then was figuring out what the seed should be. Writing nested `if`s hardcodes the tree upfront and defeats the point. This repo works through that problem from concrete Slack notification rules up to recursion schemes and `Free`.
+Having seen a bunch of talks on recursion schemes, I felt this problem models particularly well as a decision tree, allowing unfolding (ana) and folding (cata) at the same time (hylo). But, I never got around to seeing it through.
+
+Nearly a decade since, nobody writes code anymore and Scala is on life support. But recently I stumbled upon the Slack flowchart again, and like a bad breakup without proper closure, I realized it was time to time travel to 2017 and finish what I'd started.
 
 ## Before we start
 
@@ -18,10 +20,6 @@ This assumes comfort with Scala 3, Cats, and the ideas in two talks:
 From Zainab we borrow unfolding and folding decision trees; from Rob, "pushing types" - starting concrete, abstracting over what varies, and checking what falls out. Types will be redefined as we go.
 
 ## Act I. Should I get a notification?
-
-The diagram comes from Slack Engineering's [*Reducing Slack's memory footprint*](https://slack.engineering/reducing-slacks-memory-footprint/).
-
-[![Slack’s flowchart for deciding whether to notify a user about a message, including muted channels, thread subscriptions, Do Not Disturb and notification preferences](https://d34u8crftukxnk.cloudfront.net/slackpress/prod/sites/7/0_PV_09olld6K1l8jQ.png)](https://d34u8crftukxnk.cloudfront.net/slackpress/prod/sites/7/0_PV_09olld6K1l8jQ.png)
 
 Omitting threads and device-specific rules, we'll model five paths through the remaining slice. Each path ends in a single yes/no decision:
 

@@ -4,7 +4,7 @@
 
 ## One more rule
 
-Given the five Slack notification paths from the main walkthrough, we want to track how many rules are missing under each node and insert a sixth rule without touching the unaffected half of the tree.
+Given the five Slack notification paths from [Starting with paths](../Paths.md), we want to track how many rules are missing under each node and insert a sixth rule without touching the unaffected half of the tree. The examples below use [SlackPaths](SlackPaths.scala), not the ordered table from the main article.
 
 ### Materializing the forks
 

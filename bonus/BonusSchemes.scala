@@ -43,8 +43,8 @@ object BonusSchemes:
 
   // --- Slack zygomorphism ---
 
-  def totalQuestions(tree: Slack.Model): Int =
-    import Slack.*
+  def totalQuestions(tree: SlackPaths.Model): Int =
+    import SlackPaths.*
     zygo[L, Model, Stats, Int](tree)(statistics) {
       case Left(_) => 0
       case Right(b) => b.edges.map { case (_, (stats, depth)) =>
@@ -119,8 +119,8 @@ object BonusSchemes:
     verify(tree, expected, byNode)
 
   def check(): Unit =
-    val depth = totalQuestions(Slack.partial)
-    assert(depth == 16 && depth == pathsOf(Slack.partial).map(_.steps.size).sum)
+    val depth = totalQuestions(SlackPaths.partial)
+    assert(depth == 16 && depth == pathsOf(SlackPaths.partial).map(_.steps.size).sum)
 
     import Titanic.*, Titanic.given
     val (training, _, _) = splitSample(read("titanic-features.csv"))

@@ -64,7 +64,7 @@ object Checks:
     assert(pathsToLeaves(nullable).map(_.result) == Vector(null))
 
   def suspendedLookups(): Unit =
-    import Slack.*
+    import SlackPaths.*
     def unused[A]: IO[A] = IO.raiseError(new AssertionError("Read past a muted channel"))
     val lookups = Facts[IO](unused, IO.pure(true), unused, unused, unused, unused)
     val read = reader(lookups)
@@ -119,7 +119,7 @@ object Checks:
 
 @main def verifyAllDecisionTrees(args: String*): Unit =
   if args.contains("--traces") then
-    import Slack.*, Slack.given
+    import SlackPaths.*, SlackPaths.given
     // Input for the README figures and offline explorer (docs/render.mjs).
     val revised = Policy.checked(paths :+ overridePath).fold(e => sys.error(e.toString), identity)
     for (name, rows) <- List("base" -> leaves, "revised" -> revised.traces)
@@ -140,6 +140,8 @@ object Checks:
     if args.contains("--tables") then
       import decisions4s.markdown.MarkdownRenderer
       println(MarkdownRenderer.render(Slack.table))
+      println(MarkdownRenderer.render(SlackPaths.table))
     Slack.check()
+    SlackPaths.check()
     Checks.suspendedLookups()
     if args.contains("--deep") then Checks.deep(10000)

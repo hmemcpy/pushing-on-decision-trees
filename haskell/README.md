@@ -13,9 +13,63 @@ cabal run decisions -- --sudoku 53..7.... 6..195... .98....6. 8...6...3 4..8.3..
 
 Tested with GHC 9.6.7, cabal-install 3.12.1.0, `free` 5.2, and `recursion-schemes` 5.2.3 (no extra packages needed for tracing or decision tables). Answer with `y`, `n`, or `?` when playing - try three yeses, then try six abstentions (`?`).
 
-[Back to the Scala walkthrough](../README.md) · [Bonus chapter](../bonus/README.md)
+[Scala path-based walkthrough](../Paths.md) · [Decisions4s article](../README.md) · [Bonus chapter](../bonus/README.md)
 
-## What changed in translation?
+## Start with rules
+
+[SlackRules.hs](src/SlackRules.hs) is the Haskell counterpart of the six-row Decisions4s example. Haskell doesn't call the Scala library. It uses [Tables.hs](src/Tables.hs)'s `Rule` and `evaluateFirst`, adding `IsNot` for the two exclusions. `NothingSet` is the channel preference called `Nothing` in Scala; `Nothing` itself means no rule matched.
+
+Look at the type of `thread`:
+
+```haskell
+thread :: forall f. Facts f -> f Thread
+```
+
+With `f = UnaryTest` it picks the condition out of a row. With `f = IO` it picks the lookup out of a request. We need both operations at the same answer type. Put the `forall` inside a constructor and we can store nine differently typed selectors together:
+
+```haskell
+data Field d where
+  Field :: Eq x => (forall f. d f -> f x) -> Field d
+
+data Ask d r where
+  Ask :: (forall f. d f -> f x) -> (x -> r) -> Ask d r
+deriving instance Functor (Ask d)
+```
+
+`Field` carries the equality evidence for `matches`. `Ask` pairs a selector with a continuation accepting exactly its answer. This is the shape of `Coyoneda`. We don't need a second GADT of Slack questions or a finite enumeration of answers to run a policy. Unlike Scala's derived schema, the list `fields` is manual: include every selector exactly once. Its order breaks ties within a row.
+
+The state is a pair of remaining fields and surviving rules. `break` finds the first field tested by the first surviving rule. Keeping both halves of the list lets us remove that field without comparing functions.
+
+```haskell
+firstStep :: Seed d a -> FreeF (Ask d) (Maybe a) (Seed d a)
+firstStep (_, []) = Pure Nothing
+firstStep (fields, rows@(first:_)) = case break needed fields of
+  (_, []) -> Pure (Just (outcome first))
+  (before, Field get : after) -> Free $ Ask get $ \x ->
+    (before ++ after, filter (\r -> matches (get (when r)) x) rows)
+  where needed (Field get) = get (when first) /= Any
+```
+
+`FreeF` already has the two constructors we wanted. `Pure` carries the answer; `Free` carries one question. The algebra needs only `pure` and bind:
+
+```haskell
+interpretFirst :: Monad m => d m -> FreeF (Ask d) a (m a) -> m a
+interpretFirst _ (Pure a) = pure a
+interpretFirst facts (Free (Ask get next)) = get facts >>= next
+```
+
+Now choose whether to keep the program. `firstProgram = ana firstStep` fixes the intermediate type to `Free (Ask d) (Maybe a)`.
+
+```haskell
+let seed = (fields, rules)
+    program = firstProgram seed
+    replay = cata (interpretFirst facts) program
+    direct = hylo (interpretFirst facts) firstStep seed
+```
+
+The checks use `([String], a)` to record field names. Both expressions give the same ordered log without repeats and agree with a separate row scan on all 3,840 inputs: 360 send, 2,418 suppress, 1,062 uncovered. Each asks 15,090 questions in total. Lazy `all` in the Haskell row scan can also short-circuit; the Scala lookup savings aren't a claim about Haskell's baseline.
+
+## What changed in the path-based examples?
 
 Start in [Decisions.hs](src/Decisions.hs). Just like in Scala, a question `q x` pins down the type of its answer `x`. The `Ask` constructor of `Branch` hides `x` existentially while keeping the `Ord`, `Bounded`, and `Enum` dictionaries needed to enumerate every valid answer. Because `Decisions` doesn't export `Ask` and `fork`/`branch` populate every value in `[minBound .. maxBound]`, the interpreter can look up any answer safely. The examples stick to closed, finite enums with lawful ordering and enumeration - don't plug in a partial enum or an unbounded type here.
 
@@ -24,7 +78,7 @@ Our plain tree is `Free (Branch q) a`, and its single-layer view is `FreeF (Bran
 This version keeps the earlier expression and tagless-final experiments alongside the path-based Slack example.
 
 * [Expressions.hs](src/Expressions.hs) implements Rúnar's `Expr v = Free BoolAlg v` with variable substitution via `>>=`, short-circuiting monadic Boolean operators (`notM`, `&&.`, `||.`), and `interpretExpr` into any monad (`Identity`, `Trace`, or `Tree` via `branch`).
-* [Tables.hs](src/Tables.hs) provides a lightweight pure-Haskell counterpart to Decisions4s: `UnaryTest a` (`Any` or `Is a`), `evaluateFirst` and `evaluateSingle` hit policies, `lookupAnswer` (using `TestEquality` to extract typed column values and reject repeated questions), and `renderMarkdown`.
+* [Tables.hs](src/Tables.hs) also provides the `evaluateSingle` hit policy, `lookupAnswer` (using `TestEquality` to extract typed column values and reject repeated questions), and `renderMarkdown`.
 * [Decisions.hs](src/Decisions.hs) also provides `branch` (to reify expressions and tagless-final policies directly into `Tree q`), a small `Trace q` monad with `explain`, and `collectPaths`/`pathsOf` (used for both Slack paths and Titanic's 10-rule table export).
 
 1. [Slack](src/Slack.hs) models `Facts f` as native higher-kinded data - `Facts Identity` holds answers, `Facts UnaryTest` holds table rules, and `Facts m` feeds the tagless-final `policy`. One nice laziness bonus over Scala: because `Facts` fields are lazy in Haskell, `policy` skips untouched fields even in `Identity` (the tests verify this by putting `error` in every field except `muted`). For the partial policy, `foldM` composes typed paths where pattern matching on `Just Refl` via `TestEquality` proves to the compiler that two questions share the same answer type. Try writing `Muted :-> Mentions` in a step - GHC refuses to compile it.

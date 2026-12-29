@@ -2,9 +2,9 @@
 
 Nearly ten years ago I ran into a diagram showing everything Slack has to check before deciding whether to send me a notification. I remember staring at it and thinking - well, this looks an awful lot like a decision tree!
 
-Which, having watched Zainab Ali's talk on decision trees, got me thinking. Given some initial state or configuration, we should be able to *unfold* it into a tree. And given a message and my notification settings, we should be able to *fold* that tree into an answer.
+Which, having watched Zainab Ali's talk on decision trees, got me thinking. Given some initial state or configuration, we should be able to *unfold* it into a tree (`ana`). And given a message and my notification settings, we should be able to *fold* that tree into an answer (`cata`).
 
-In other words, an `ana` followed by a `cata`. And if all we care about is the final yes or no, we should be able to fuse both passes into a single `hylo`.
+If all I want to know is whether I'll get a notification, I should be able to *fuse* the unfold and the fold (`hylo`) and skip the intermediate tree altogether.
 
 There, I've saved you the trouble of reading the rest of this README :)
 
@@ -17,7 +17,7 @@ I'm assuming you're reasonably comfortable with Scala 3 and Cats, and have seen 
 * Rob Norris, [Pure Functional Database Programming with Fixpoint Types](https://www.youtube.com/watch?v=rBmx9NsNSXM)
 * Zainab Ali, [Exploring Decision Trees with Matryoshka](https://www.youtube.com/watch?v=TrPlVnoLxTI)
 
-From Zainab I'm borrowing the idea of growing a tree and folding it. From Rob, the method of getting there. Start with something embarrassingly specific, abstract over the thing that changes and occasionally stop and look at the types. You might recognize one of them.
+From Zainab I'm borrowing the idea of unfolding a tree and folding it back up. From Rob, the method of getting there. Start with something embarrassingly specific, abstract over the thing that changes and occasionally stop and look at the types. You might recognize one of them.
 
 We'll be redefining types as we go.
 
@@ -55,11 +55,15 @@ case class Facts(
 
 Take the last row. The channel isn't muted, I'm in Do Not Disturb and nobody's overridden it. Leave me alone.
 
+![Follow No from Muted, Yes from In DnD and No from Override to Suppress.](docs/figures/path.svg)
+
 How would I write down just that one rule?
 
 ### Follow the arrows
 
 Each diamond in the picture has a bunch of arrows coming out of it. To describe a step along a path I need the diamond and the arrow I took.
+
+In other words, `InDnD(true)` is one step. The last `No` in the picture answers the override question. The decision to suppress the notification comes *after* it.
 
 ```scala
 enum Step:
@@ -224,6 +228,8 @@ There's a small problem. Follow `muted(false)`, `dnd(true)`, `overrideDnD(true)`
 
 I have absolutely no idea. I haven't written that rule yet. Returning `false` would be making a decision on my behalf. I'd like a leaf to hold an `Option[Boolean]`. Or, come to think of it, whatever I please. And there's nothing particularly Slack-ish about the questions either.
 
+![With DnD on, an override leads to an uncovered leaf, None. No override leads to a deliberate Some(false).](docs/figures/fork.svg)
+
 ```scala
 enum Tree[Q[_], A]:
   case Leaf(value: A)
@@ -272,6 +278,8 @@ ask(q).flatMap(next)
 
 That's our `Node(q, next)`! Every tree we can write is either a `pure` value or a lifted instruction followed by a `flatMap`. And we haven't asked for a single thing of `Q`.
 
+![Before flatMap, asking Muted returns true or false. Afterwards the true leaf becomes Suppress and the false leaf becomes the next question, In DnD.](docs/figures/bind.svg)
+
 At about this point a bell went off. Rúnar Bjarnason gets here by way of the Gang of Four in [*The Interpreter Pattern Revisited*](https://www.youtube.com/watch?v=hmX2s3pe_qk). I got here trying to find out why Slack was beeping at me.
 
 We've just implemented a free monad.
@@ -291,6 +299,8 @@ I still don't have a tree.
 Let's do this by hand. All five paths start with `muted`. Put the paths starting with `muted(true)` in one pile and those starting with `muted(false)` in another. Cross the first step off every path.
 
 What's left in the first pile? A single rule with no more steps and an answer, `Suppress`. In the second pile I have four rules, all of which now start with `dnd`.
+
+![The first step of the unfold (ana). Splitting the five rules at Muted leaves one finished rule on Yes and four suffixes starting with DnD on No.](docs/figures/split.svg)
 
 Oh. I have exactly the same problem I started with, only smaller.
 
@@ -339,7 +349,7 @@ def map[R, B](layer: Layer[R])(f: R => B): Layer[B] = layer match
 
 There's our `Functor`. Pay attention to that `andThen`. Composing two functions doesn't call either of them.
 
-### Growing a tree
+### Unfold the rules into a tree (`ana`)
 
 Given a layer whose children are already trees, I know how to make a tree. We worked that one out a few paragraphs ago.
 
@@ -355,9 +365,11 @@ def ana(seed: Seed): T =
   embed(map(grow(seed))(ana))
 ```
 
-There's the *anamorphism*. `grow` is its coalgebra. And thanks to `andThen` we've only had to split the first pile. The rest of the work is sitting in the continuation.
+Remember those two piles? `grow` splits the rules once. `ana` says “do the same thing with each pile”. That's an **unfold**, or *anamorphism*. `grow` is its coalgebra.
 
-### And folding it
+Thanks to `andThen` we've only had to split the first pile so far. The rest of the work is sitting in the continuation.
+
+### Fold the tree into a decision (`cata`)
 
 Give me the facts and I can tell you which arrow to follow. If you tell me the answer waiting at the end of that arrow, we're done.
 
@@ -382,7 +394,9 @@ def cata(tree: T)(read: Question ~> Id): Decision =
   select(read)(map(project(tree))(child => cata(child)(read)))
 ```
 
-And there's the *catamorphism*. Let's try the last row of the table.
+And there's our **fold**, or *catamorphism* (`cata`). Where `grow` turned a pile of rules into one layer, `select(read)` takes one layer and gives me back a decision. It only calls `next` for the answer it got from `read`.
+
+Let's try the last row of the table.
 
 ```scala
 val facts = Facts[Id](Mentions, muted = false, dnd = true,
@@ -395,7 +409,31 @@ cata(tree)(read)  // Some(false)
 
 I'm mentioned, but I'm in Do Not Disturb. We never even got around to asking about the mention.
 
-### Do I have to build the tree?
+![Fold (cata) with DnD on. Only the purple path is evaluated. Muted is false, DnD is true and override is false. The whole preference subtree is skipped.](docs/figures/trace.svg)
+
+Try changing `mention`. Nothing happens. Now turn off DnD and try again.
+
+<details>
+<summary>Which questions do we ask this time?</summary>
+
+![Fold (cata) with DnD off. The path goes through Mentions, skips the DM shortcut, and reaches Mentioned. Yes sends a notification.](docs/figures/mention.svg)
+
+We finally got to `mention`! With `mention = true` we get `Some(true)`. Flip it to `false` and we get... `None`. Have another look at those five rules.
+
+</details>
+
+<details>
+<summary>How do I walk the tree myself?</summary>
+
+Open <a href="docs/index.html">docs/index.html</a> in a browser. On GitHub, use **Download raw file** on that page and open the downloaded HTML. Everything's in that one file.
+
+**Replay** takes you back to the first question. **Next** follows one arrow and shows how many rules are left. Or just pick a leaf and see which facts would get you there.
+
+</details>
+
+### Fuse the unfold and the fold (`hylo`)
+
+Do I actually have to build the tree?
 
 Look at what `cata(ana(paths))(read)` does. As soon as `ana` wraps a layer in `Free`, `cata` takes it apart again. What if I just handed the layer straight to `select` after mapping the very same operation over the next pile?
 
@@ -404,7 +442,11 @@ def hylo(seed: Seed)(read: Question ~> Id): Decision =
   select(read)(map(grow(seed))(rest => hylo(rest)(read)))
 ```
 
-There. My `hylo`. Took me long enough :)
+We've just **fused the unfold and the fold**. Same `grow`, same `select(read)`. The pile of rules goes in, a decision comes out, and we never build the `Free` in between.
+
+That's a *hylomorphism*. There's my `hylo`. Took me long enough :)
+
+![Unfold (ana) turns the rules into a tree. Fold (cata) uses the facts to reach Suppress. Fusing the two (hylo) reaches Suppress directly from the same rules and facts.](docs/figures/fusion.svg)
 
 In the runnable version [Droste](https://github.com/higherkindness/droste) supplies all three recursions. We abstract over the question family and the type of the result, wrap `grow` and `select` in `Coalgebra` and `Algebra` and give Droste the `Embed` and `Project` instances above. Here are the three calls, with the types filled in.
 
@@ -416,7 +458,7 @@ val run: Seed => Decision = scheme.hylo(select(read), grow)
 assert(fold(build(paths)) == run(paths))
 ```
 
-Both versions ask just one question on a muted channel. That's the doing of `next.andThen`. The `hylo` saves us wrapping each layer in `Free` only to take it apart again.
+Both versions ask just one question on a muted channel. That's the doing of `next.andThen`. We already had that before we fused anything.
 
 One wrinkle. Holding on to the result of `ana` keeps the first split, but a function doesn't memoize its result. Follow the same arrow twice and we'll split the next pile twice. For six fields I can live with that.
 
@@ -509,6 +551,8 @@ assert(covered.toSet == paths.toSet)
 
 Five rules, seven leaves. One of the two holes is the DnD override we ran into earlier. The other is a message in a mentions-only channel that isn't a DM and doesn't mention me, with mute and DnD both off.
 
+![All seven traces, including both dashed No rule leaves. The DnD override covers eight possible inputs and an unmentioned non-DM accounts for two.](docs/figures/leaves.svg)
+
 The first hole accounts for eight possible snapshots of `Facts`. I still have two choices each for `preference`, `directMessage` and `mention`. The second accounts for two, since nobody asked about `overrideDnD`. Ten out of 64.
 
 Remember `sendEverything`?
@@ -519,6 +563,10 @@ val revised = paths :+ overridePath
 ```
 
 That fills in four of the eight. I still have two holes! One of them just moved down a level to `preference(Mentions)`.
+
+![The sixth rule replaces the override hole with a Preference question. Everything now sends, while Mentions still has no rule.](docs/figures/override.svg)
+
+In the explorer, set **Muted** to No, both DnD fields to Yes and **Preference** to Everything. Toggle **Add the sixth rule**. We just went from `None` to `Some(true)` without touching the other side of the tree.
 
 ### Those dashes in the table
 
@@ -587,5 +635,7 @@ scala-cli run . -- --deep       # also exercise the finite tree machinery at dep
 ```
 
 Start with [the five rules](src/Slack.scala) and [the unfold and fold](src/Policy.scala). The [selectors](src/Schema.scala), [tracing and tabulation](src/Decisions.scala) and [table export](src/Tables.scala) are shared. The code keeps only the final versions of the types.
+
+The [interactive tree](docs/index.html) runs offline. To regenerate the figures and both trees from the Scala traces, run `scala-cli run . -- --traces | node docs/render.mjs`.
 
 [One more rule](bonus/README.md) looks at editing an already annotated tree and reusing untouched subtrees. There's also a [Haskell version](haskell/README.md).

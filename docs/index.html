@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Should I get a notification? · Pushing on decision trees</title>
+<style>
+*{box-sizing:border-box}
+:root{font:16px/1.5 system-ui,sans-serif;color:#302637;background:#f8f6f2;--plum:#5b306e;--faint:#dfdae1}
+body{max-width:1240px;margin:auto;padding:26px 36px 32px}
+header, .row, nav, .controls, .field, .key, .brand{display:flex;align-items:center;gap:12px}
+header,.row,.field{justify-content:space-between}
+header{border-bottom:1px solid var(--faint);padding-bottom:17px}
+a{color:var(--plum);text-underline-offset:4px}
+.brand{font-size:15px;font-weight:710;letter-spacing:-.25px}
+h1{font:normal clamp(34px,4.1vw,56px)/1.1 Georgia,serif;letter-spacing:-.04em;margin:28px 0 10px}
+p{margin:0}
+.intro{color:#63596b;margin-bottom:24px}
+button,select{font:inherit;cursor:pointer;color:inherit;border:1px solid #cfc7d2;background:white;border-radius:8px;min-height:39px;padding:7px 14px;font-size:14px;font-weight:580}
+button:enabled:hover,select:hover{background:#f2edf5}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid #865ca5;outline-offset:3px}
+button:disabled{opacity:.45;cursor:default}
+main{display:grid;grid-template-columns:minmax(292px,32%) 1fr;border:1px solid #d5cfd8;border-radius:18px;background:white;overflow:hidden}
+aside{padding:24px;border-right:1px solid var(--faint)}
+h2{font-size:19px;letter-spacing:-.5px;margin:0}
+#reset{border:none;padding:0 4px;min-height:28px;color:var(--plum);text-decoration:underline;text-underline-offset:3px}
+.field{padding:11px 0;gap:3px}
+.field span{font-size:14px;font-weight:570}
+.field span:before{content:"";display:inline-block;margin-right:8px;width:7px;height:7px;border:1.5px solid #b0a7b5;border-radius:50%}
+.field.used span:before{background:var(--plum);border-color:var(--plum)}
+.field.used span{color:var(--plum);font-weight:720}
+.field select{min-width:110px;padding:7px}
+.field+.field{border-top:1px solid #f0edf0}
+#fields{margin:10px 0}
+.key{color:#65566e;font-size:13px;gap:6px}
+.key b{color:var(--plum)}
+.rule{border-top:1px solid var(--faint);margin-top:20px;padding-top:20px}
+.rule label{display:flex;align-items:center;font-size:15px;font-weight:670;gap:8px;cursor:pointer}
+input{accent-color:var(--plum);height:18px;width:18px;margin:0}
+.rule p{font-size:13px;color:#65566e;margin-top:6px}
+#coverage{margin-top:13px;font-size:13px;font-weight:640}
+#chart{background-color:#fbfaf7;background-image:radial-gradient(#e3dfe4 .85px,transparent .85px);background-size:16px 16px;display:flex;flex-direction:column;justify-content:center;padding:14px}
+#chart svg{width:100%;display:block;overflow:visible}
+#chart svg[hidden]{display:none}
+[data-id]{cursor:pointer}
+[data-id]:focus-visible{outline:none}
+[data-id]:focus-visible rect,[data-id]:hover rect{stroke:var(--plum);stroke-width:3}
+[data-field].on rect{fill:var(--plum);stroke:var(--plum)}
+[data-field].on text{fill:white}
+[data-to].on path:first-child{stroke:var(--plum);stroke-width:4}
+[data-to].on path:nth-child(2){fill:var(--plum)}
+[data-to].on text{fill:var(--plum);font-weight:750}
+[data-result].on rect{stroke-width:3}
+[data-id].off,[data-to].off{opacity:.6}
+[data-id].off:hover,[data-id].off:focus-visible{opacity:1}
+[data-id].current rect{stroke:#36a48e;stroke-width:3.5}
+#hint{font-size:13px;text-align:center;color:#65566e;margin-bottom:4px}
+section{grid-column:1/-1;border-top:1px solid var(--faint);padding:20px 24px}
+nav{gap:6px}
+#next{background:var(--plum);color:white;border-color:var(--plum)}
+#next:enabled:hover{background:#452355}
+#status{font-size:22px;letter-spacing:-.6px;font-weight:720}
+#detail{font-size:14px;color:#65566e;margin-top:2px}
+#log{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:16px}
+code{font:13px/1.5 ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
+#log code{background:#f2edf5;color:#522961;padding:5px 9px;border-radius:5px}
+#log code:last-child{font-weight:700}
+#log span{color:#8e8093}
+footer{display:flex;justify-content:space-between;gap:12px;color:#63596b;font-size:13px;margin-top:16px}
+@media(max-width:940px){
+ body{padding:20px 16px}
+ aside{padding:16px}
+ #chart{padding:5px}
+}
+@media(max-width:780px){
+ main{display:flex;flex-direction:column}
+ #chart{order:-2;padding:6px 0}
+ section{order:-1;padding:15px;border-bottom:1px solid var(--faint)}
+ aside{border:none}
+ .controls{flex-wrap:wrap}
+ .heading{width:100%}
+ nav{width:100%;margin-top:10px}
+ nav button{flex:1}
+ .intro{font-size:14px;margin-bottom:18px}
+ header,footer{font-size:12px}
+ .brand{font-size:13px;gap:6px}
+ header a{white-space:nowrap}
+ #log code{font-size:12px}
+ #hint{font-size:12px}
+ .field select{min-width:135px}
+ h1{margin-top:20px}
+}
+</style>
+<header>
+  <div class="brand"><svg width="30" height="30" viewBox="0 0 30 30" aria-hidden="true"><path d="M15 5V14H5V24M15 14H25V24" stroke="#5b306e" fill="none" stroke-width="2.5"/><rect x="10" width="10" height="10" rx="3" fill="#5b306e"/><circle cx="5" cy="24" r="5" fill="#0f846b"/><circle cx="25" cy="24" r="5" fill="#b04460"/></svg>Pushing on decision trees</div>
+  <a href="https://github.com/hmemcpy/pushing-on-decision-trees#readme">Read the story ↗</a>
+</header>
+<h1>Should I get a notification?</h1>
+<p class="intro">Change a fact or pick a branch. Follow the purple path to see which questions Slack needed to ask.</p>
+<main>
+  <aside>
+    <div class="row"><h2>Facts</h2><button id="reset">Reset example</button></div>
+    <div id="fields"></div>
+    <div class="key"><b>●</b> Asked on this path</div>
+    <div class="rule">
+      <label><input type="checkbox" id="sixth"> Add the sixth rule</label>
+      <p>With DnD overridden, send a notification if the preference is Everything.</p>
+      <div id="coverage"></div>
+    </div>
+  </aside>
+  <div id="chart">
+    <noscript>Enable JavaScript to explore the paths.</noscript>
+<!-- diagrams -->
+<svg viewBox="0 0 820 556" text-anchor="middle" stroke-linejoin="round" data-version="0" role="group" aria-label="Decision tree with 5 rules">
+<g data-to="r0"><path d="M287 62 V82 q0 7 -7 7 H93 q-7 0 -7 7 V108" stroke="#9b92a0" stroke-width="2" fill="none"/><path fill="#9b92a0" d="M81 106h10l-5 9Z"/><rect x="166.5" y="77" width="40" height="24" rx="9" fill="#fbfaf7" stroke="none" /><text x="186.5" y="94.1" fill="#554f5f" font-size="15" font-weight="650">Yes</text></g>
+<g data-to="r1"><path d="M287 62 V82 q0 7 7 7 H448 q7 0 7 7 V108" stroke="#9b92a0" stroke-width="2" fill="none"/><path fill="#9b92a0" d="M450 106h10l-5 9Z"/><rect x="355" y="77" width="32" height="24" rx="9" fill="#fbfaf7" stroke="none" /><text x="371" y="94.1" fill="#554f5f" font-size="15" font-weight="650">No</text></g>
+<g data-to="r10"><path d="M455 156 V176 q0 7 -7 7 H245 q-7 0 -7 7 V202" stroke="#9b92a0" stroke-width="2" fill="none"/><path fill="#9b92a0" d="M233 200h10l-5 9Z"/><rect x="326.5" y="171" width="40" height="24" rx="9" fill="#fbfaf7" stroke="none" /><text x="346.5" y="188.1" fill="#554f5f" font-size="15" font-weight="650">Yes</text></g>
+<g data-to="r100"><path d="M238 250 V270 q0 7 -7 7 H181 q-7 0 -7 7 V296" stroke="#9b92a0" stroke-width="2" fill="none"/><path fill="#9b92a0" d="M169 294h10l-5 9Z"/><rect x="186" y="265" width="40" height="24" rx="9" fill="#fbfaf7" stroke="none" /><text x="206" y="282.1" fill="#554f5f" font-size="15" font-weight="650">Yes</text></g>
+<g data-to="r101"><path d="M238 250 V270 q0 7 7 7 H317 q7 0 7 7 V296" stroke="#9b92a0" stroke-width="2" fill="none"/><path fill="#9b92a0" d="M319 294h10l-5 9Z"/><rect x="265" y="265" width="32" height="24" rx="9" fill="#fbfaf7" stroke="none" /><text x="281" y="282.1" fill="#554f5f" font-size="15" font-weight="650">No</text></g>
+<g data-to="r11"><path d="M455 156 V176 q0 7 7 7 H596 q7 0 7 7 V202" stroke="#9b92a0" stroke-width="2" fill="none"/><path fill="#9b92a0" d="M598 200h10l-5 9Z"/><rect x="513" y="171" width="32" height="24" rx="9" fill="#fbfaf7" stroke="none" /><text x="529" y="188.1" fill="#554f5f" font-size="15" font-weight="650">No</text></g>
+<g data-to="r110"><path d="M603 250 V270 q0 7 -7 7 H489 q-7 0 -7 7 V296" stroke="#9b92a0" stroke-width="2" fill="none"/><path fill="#9b92a0" d="M477 294h10l-5 9Z"/><rect x="494.5" y="265" width="96" height="24" rx="9" fill="#fbfaf7" stroke="none" /><text x="542.5" y="282.1" fill="#554f5f" font-size="15" font-weight="650">Everything</text></g>
+<g data-to="r111"><path d="M603 250 V270 q0 7 7 7 H690 q7 0 7 7 V296" stroke="#9b92a0" stroke-width="2" fill="none"/><path fill="#9b92a0" d="M692 294h10l-5 9Z"/><rect x="610" y="265" width="80" height="24" rx="9" fill="#fbfaf7" stroke="none" /><text x="650" y="282.1" fill="#554f5f" font-size="15" font-weight="650">Mentions</text></g>
+<g data-to="r1110"><path d="M697 344 V364 q0 7 -7 7 H495 q-7 0 -7 7 V390" stroke="#9b92a0" stroke-width="2" fill="none"/><path fill="#9b92a0" d="M483 388h10l-5 9Z"/><rect x="572.5" y="359" width="40" height="24" rx="9" fill="#fbfaf7" stroke="none" /><text x="592.5" y="376.1" fill="#554f5f" font-size="15" font-weight="650">Yes</text></g>
+<g data-to="r1111"><path d="M697 344 V364 q0 7 -7 7 H686 q-7 0 -7 7 V390" stroke="#9b92a0" stroke-width="2" fill="none"/><path fill="#9b92a0" d="M674 388h10l-5 9Z"/><rect x="672" y="359" width="32" height="24" rx="9" fill="#fbfaf7" stroke="none" /><text x="688" y="376.1" fill="#554f5f" font-size="15" font-weight="650">No</text></g>
+<g data-to="r11110"><path d="M679 438 V458 q0 7 -7 7 H556 q-7 0 -7 7 V484" stroke="#9b92a0" stroke-width="2" fill="none"/><path fill="#9b92a0" d="M544 482h10l-5 9Z"/><rect x="594" y="453" width="40" height="24" rx="9" fill="#fbfaf7" stroke="none" /><text x="614" y="470.1" fill="#554f5f" font-size="15" font-weight="650">Yes</text></g>
+<g data-to="r11111"><path d="M679 438 V458 q0 7 7 7 H729 q7 0 7 7 V484" stroke="#9b92a0" stroke-width="2" fill="none"/><path fill="#9b92a0" d="M731 482h10l-5 9Z"/><rect x="691.5" y="453" width="32" height="24" rx="9" fill="#fbfaf7" stroke="none" /><text x="707.5" y="470.1" fill="#554f5f" font-size="15" font-weight="650">No</text></g>
+<g data-id="r" data-answer="" data-count="5" data-field="muted"><rect x="212.5" y="22" width="149" height="40" rx="9" fill="#fff" stroke="#a89aae" stroke-width="1.5"/><text x="287" y="47.78" fill="#302637" font-size="17" font-weight="600">Muted?</text></g>
+<g data-id="r0" data-answer="true" data-count="1" data-result="false"><rect x="27" y="117" width="118" height="38" rx="19" fill="#fbe7e9" stroke="#96364d" stroke-width="1.5"/><text x="86" y="141.78" fill="#96364d" font-size="17" font-weight="600">Suppress</text></g>
+<g data-id="r1" data-answer="false" data-count="4" data-field="dnd"><rect x="380.5" y="116" width="149" height="40" rx="9" fill="#fff" stroke="#a89aae" stroke-width="1.5"/><text x="455" y="141.78" fill="#302637" font-size="17" font-weight="600">In DnD?</text></g>
+<g data-id="r10" data-answer="true" data-count="1" data-field="overrideDnD"><rect x="163.5" y="210" width="149" height="40" rx="9" fill="#fff" stroke="#a89aae" stroke-width="1.5"/><text x="238" y="235.78" fill="#302637" font-size="17" font-weight="600">Override?</text></g>
+<g data-id="r100" data-answer="true" data-count="0" data-result="None"><rect x="115" y="305" width="118" height="38" rx="19" fill="#fff1d0" stroke="#91530c" stroke-width="1.5" stroke-dasharray="5 4"/><text x="174" y="329.78" fill="#91530c" font-size="17" font-weight="600">No rule</text></g>
+<g data-id="r101" data-answer="false" data-count="1" data-result="false"><rect x="265" y="305" width="118" height="38" rx="19" fill="#fbe7e9" stroke="#96364d" stroke-width="1.5"/><text x="324" y="329.78" fill="#96364d" font-size="17" font-weight="600">Suppress</text></g>
+<g data-id="r11" data-answer="false" data-count="3" data-field="preference"><rect x="528.5" y="210" width="149" height="40" rx="9" fill="#fff" stroke="#a89aae" stroke-width="1.5"/><text x="603" y="235.78" fill="#302637" font-size="17" font-weight="600">Preference?</text></g>
+<g data-id="r110" data-answer="Everything" data-count="1" data-result="true"><rect x="423" y="305" width="118" height="38" rx="19" fill="#dcf3e9" stroke="#05644f" stroke-width="1.5"/><text x="482" y="329.78" fill="#05644f" font-size="17" font-weight="600">Send</text></g>
+<g data-id="r111" data-answer="Mentions" data-count="2" data-field="directMessage"><rect x="605.5" y="304" width="183" height="40" rx="9" fill="#fff" stroke="#a89aae" stroke-width="1.5"/><text x="697" y="329.78" fill="#302637" font-size="17" font-weight="600">Direct message?</text></g>
+<g data-id="r1110" data-answer="true" data-count="1" data-result="true"><rect x="429" y="399" width="118" height="38" rx="19" fill="#dcf3e9" stroke="#05644f" stroke-width="1.5"/><text x="488" y="423.78" fill="#05644f" font-size="17" font-weight="600">Send</text></g>
+<g data-id="r1111" data-answer="false" data-count="1" data-field="mention"><rect x="604.5" y="398" width="149" height="40" rx="9" fill="#fff" stroke="#a89aae" stroke-width="1.5"/><text x="679" y="423.78" fill="#302637" font-size="17" font-weight="600">Mentioned?</text></g>
+<g data-id="r11110" data-answer="true" data-count="1" data-result="true"><rect x="490" y="493" width="118" height="38" rx="19" fill="#dcf3e9" stroke="#05644f" stroke-width="1.5"/><text x="549" y="517.78" fill="#05644f" font-size="17" font-weight="600">Send</text></g>
+<g data-id="r11111" data-answer="false" data-count="0" data-result="None"><rect x="677" y="493" width="118" height="38" rx="19" fill="#fff1d0" stroke="#91530c" stroke-width="1.5" stroke-dasharray="5 4"/><text x="736" y="517.78" fill="#91530c" font-size="17" font-weight="600">No rule</text></g>
+</svg>
+<svg viewBox="0 0 820 556" text-anchor="middle" stroke-linejoin="round" data-version="1" role="group" aria-label="Decision tree with 6 rules">
+<g data-to="r0"><path d="M287 62 V82 q0 7 -7 7 H93 q-7 0 -7 7 V108" stroke="#9b92a0" stroke-width="2" fill="none"/><path fill="#9b92a0" d="M81 106h10l-5 9Z"/><rect x="166.5" y="77" width="40" height="24" rx="9" fill="#fbfaf7" stroke="none" /><text x="186.5" y="94.1" fill="#554f5f" font-size="15" font-weight="650">Yes</text></g>
+<g data-to="r1"><path d="M287 62 V82 q0 7 7 7 H448 q7 0 7 7 V108" stroke="#9b92a0" stroke-width="2" fill="none"/><path fill="#9b92a0" d="M450 106h10l-5 9Z"/><rect x="355" y="77" width="32" height="24" rx="9" fill="#fbfaf7" stroke="none" /><text x="371" y="94.1" fill="#554f5f" font-size="15" font-weight="650">No</text></g>
+<g data-to="r10"><path d="M455 156 V176 q0 7 -7 7 H245 q-7 0 -7 7 V202" stroke="#9b92a0" stroke-width="2" fill="none"/><path fill="#9b92a0" d="M233 200h10l-5 9Z"/><rect x="326.5" y="171" width="40" height="24" rx="9" fill="#fbfaf7" stroke="none" /><text x="346.5" y="188.1" fill="#554f5f" font-size="15" font-weight="650">Yes</text></g>
+<g data-to="r100"><path d="M238 250 V270 q0 7 -7 7 H181 q-7 0 -7 7 V296" stroke="#9b92a0" stroke-width="2" fill="none"/><path fill="#9b92a0" d="M169 294h10l-5 9Z"/><rect x="186" y="265" width="40" height="24" rx="9" fill="#fbfaf7" stroke="none" /><text x="206" y="282.1" fill="#554f5f" font-size="15" font-weight="650">Yes</text></g>
+<g data-to="r1000"><path d="M174 344 V364 q0 7 -7 7 H71 q-7 0 -7 7 V390" stroke="#9b92a0" stroke-width="2" fill="none"/><path fill="#9b92a0" d="M59 388h10l-5 9Z"/><rect x="71" y="359" width="96" height="24" rx="9" fill="#fbfaf7" stroke="none" /><text x="119" y="376.1" fill="#554f5f" font-size="15" font-weight="650">Everything</text></g>
+<g data-to="r1001"><path d="M174 344 V364 q0 7 7 7 H273 q7 0 7 7 V390" stroke="#9b92a0" stroke-width="2" fill="none"/><path fill="#9b92a0" d="M275 388h10l-5 9Z"/><rect x="187" y="359" width="80" height="24" rx="9" fill="#fbfaf7" stroke="none" /><text x="227" y="376.1" fill="#554f5f" font-size="15" font-weight="650">Mentions</text></g>
+<g data-to="r101"><path d="M238 250 V270 q0 7 7 7 H317 q7 0 7 7 V296" stroke="#9b92a0" stroke-width="2" fill="none"/><path fill="#9b92a0" d="M319 294h10l-5 9Z"/><rect x="265" y="265" width="32" height="24" rx="9" fill="#fbfaf7" stroke="none" /><text x="281" y="282.1" fill="#554f5f" font-size="15" font-weight="650">No</text></g>
+<g data-to="r11"><path d="M455 156 V176 q0 7 7 7 H596 q7 0 7 7 V202" stroke="#9b92a0" stroke-width="2" fill="none"/><path fill="#9b92a0" d="M598 200h10l-5 9Z"/><rect x="513" y="171" width="32" height="24" rx="9" fill="#fbfaf7" stroke="none" /><text x="529" y="188.1" fill="#554f5f" font-size="15" font-weight="650">No</text></g>
+<g data-to="r110"><path d="M603 250 V270 q0 7 -7 7 H489 q-7 0 -7 7 V296" stroke="#9b92a0" stroke-width="2" fill="none"/><path fill="#9b92a0" d="M477 294h10l-5 9Z"/><rect x="494.5" y="265" width="96" height="24" rx="9" fill="#fbfaf7" stroke="none" /><text x="542.5" y="282.1" fill="#554f5f" font-size="15" font-weight="650">Everything</text></g>
+<g data-to="r111"><path d="M603 250 V270 q0 7 7 7 H690 q7 0 7 7 V296" stroke="#9b92a0" stroke-width="2" fill="none"/><path fill="#9b92a0" d="M692 294h10l-5 9Z"/><rect x="610" y="265" width="80" height="24" rx="9" fill="#fbfaf7" stroke="none" /><text x="650" y="282.1" fill="#554f5f" font-size="15" font-weight="650">Mentions</text></g>
+<g data-to="r1110"><path d="M697 344 V364 q0 7 -7 7 H495 q-7 0 -7 7 V390" stroke="#9b92a0" stroke-width="2" fill="none"/><path fill="#9b92a0" d="M483 388h10l-5 9Z"/><rect x="572.5" y="359" width="40" height="24" rx="9" fill="#fbfaf7" stroke="none" /><text x="592.5" y="376.1" fill="#554f5f" font-size="15" font-weight="650">Yes</text></g>
+<g data-to="r1111"><path d="M697 344 V364 q0 7 -7 7 H686 q-7 0 -7 7 V390" stroke="#9b92a0" stroke-width="2" fill="none"/><path fill="#9b92a0" d="M674 388h10l-5 9Z"/><rect x="672" y="359" width="32" height="24" rx="9" fill="#fbfaf7" stroke="none" /><text x="688" y="376.1" fill="#554f5f" font-size="15" font-weight="650">No</text></g>
+<g data-to="r11110"><path d="M679 438 V458 q0 7 -7 7 H556 q-7 0 -7 7 V484" stroke="#9b92a0" stroke-width="2" fill="none"/><path fill="#9b92a0" d="M544 482h10l-5 9Z"/><rect x="594" y="453" width="40" height="24" rx="9" fill="#fbfaf7" stroke="none" /><text x="614" y="470.1" fill="#554f5f" font-size="15" font-weight="650">Yes</text></g>
+<g data-to="r11111"><path d="M679 438 V458 q0 7 7 7 H729 q7 0 7 7 V484" stroke="#9b92a0" stroke-width="2" fill="none"/><path fill="#9b92a0" d="M731 482h10l-5 9Z"/><rect x="691.5" y="453" width="32" height="24" rx="9" fill="#fbfaf7" stroke="none" /><text x="707.5" y="470.1" fill="#554f5f" font-size="15" font-weight="650">No</text></g>
+<g data-id="r" data-answer="" data-count="6" data-field="muted"><rect x="212.5" y="22" width="149" height="40" rx="9" fill="#fff" stroke="#a89aae" stroke-width="1.5"/><text x="287" y="47.78" fill="#302637" font-size="17" font-weight="600">Muted?</text></g>
+<g data-id="r0" data-answer="true" data-count="1" data-result="false"><rect x="27" y="117" width="118" height="38" rx="19" fill="#fbe7e9" stroke="#96364d" stroke-width="1.5"/><text x="86" y="141.78" fill="#96364d" font-size="17" font-weight="600">Suppress</text></g>
+<g data-id="r1" data-answer="false" data-count="5" data-field="dnd"><rect x="380.5" y="116" width="149" height="40" rx="9" fill="#fff" stroke="#a89aae" stroke-width="1.5"/><text x="455" y="141.78" fill="#302637" font-size="17" font-weight="600">In DnD?</text></g>
+<g data-id="r10" data-answer="true" data-count="2" data-field="overrideDnD"><rect x="163.5" y="210" width="149" height="40" rx="9" fill="#fff" stroke="#a89aae" stroke-width="1.5"/><text x="238" y="235.78" fill="#302637" font-size="17" font-weight="600">Override?</text></g>
+<g data-id="r100" data-answer="true" data-count="1" data-field="preference"><rect x="99.5" y="304" width="149" height="40" rx="9" fill="#fff" stroke="#a89aae" stroke-width="1.5"/><text x="174" y="329.78" fill="#302637" font-size="17" font-weight="600">Preference?</text></g>
+<g data-id="r1000" data-answer="Everything" data-count="1" data-result="true"><rect x="5" y="399" width="118" height="38" rx="19" fill="#dcf3e9" stroke="#05644f" stroke-width="1.5"/><text x="64" y="423.78" fill="#05644f" font-size="17" font-weight="600">Send</text></g>
+<g data-id="r1001" data-answer="Mentions" data-count="0" data-result="None"><rect x="221" y="399" width="118" height="38" rx="19" fill="#fff1d0" stroke="#91530c" stroke-width="1.5" stroke-dasharray="5 4"/><text x="280" y="423.78" fill="#91530c" font-size="17" font-weight="600">No rule</text></g>
+<g data-id="r101" data-answer="false" data-count="1" data-result="false"><rect x="265" y="305" width="118" height="38" rx="19" fill="#fbe7e9" stroke="#96364d" stroke-width="1.5"/><text x="324" y="329.78" fill="#96364d" font-size="17" font-weight="600">Suppress</text></g>
+<g data-id="r11" data-answer="false" data-count="3" data-field="preference"><rect x="528.5" y="210" width="149" height="40" rx="9" fill="#fff" stroke="#a89aae" stroke-width="1.5"/><text x="603" y="235.78" fill="#302637" font-size="17" font-weight="600">Preference?</text></g>
+<g data-id="r110" data-answer="Everything" data-count="1" data-result="true"><rect x="423" y="305" width="118" height="38" rx="19" fill="#dcf3e9" stroke="#05644f" stroke-width="1.5"/><text x="482" y="329.78" fill="#05644f" font-size="17" font-weight="600">Send</text></g>
+<g data-id="r111" data-answer="Mentions" data-count="2" data-field="directMessage"><rect x="605.5" y="304" width="183" height="40" rx="9" fill="#fff" stroke="#a89aae" stroke-width="1.5"/><text x="697" y="329.78" fill="#302637" font-size="17" font-weight="600">Direct message?</text></g>
+<g data-id="r1110" data-answer="true" data-count="1" data-result="true"><rect x="429" y="399" width="118" height="38" rx="19" fill="#dcf3e9" stroke="#05644f" stroke-width="1.5"/><text x="488" y="423.78" fill="#05644f" font-size="17" font-weight="600">Send</text></g>
+<g data-id="r1111" data-answer="false" data-count="1" data-field="mention"><rect x="604.5" y="398" width="149" height="40" rx="9" fill="#fff" stroke="#a89aae" stroke-width="1.5"/><text x="679" y="423.78" fill="#302637" font-size="17" font-weight="600">Mentioned?</text></g>
+<g data-id="r11110" data-answer="true" data-count="1" data-result="true"><rect x="490" y="493" width="118" height="38" rx="19" fill="#dcf3e9" stroke="#05644f" stroke-width="1.5"/><text x="549" y="517.78" fill="#05644f" font-size="17" font-weight="600">Send</text></g>
+<g data-id="r11111" data-answer="false" data-count="0" data-result="None"><rect x="677" y="493" width="118" height="38" rx="19" fill="#fff1d0" stroke="#91530c" stroke-width="1.5" stroke-dasharray="5 4"/><text x="736" y="517.78" fill="#91530c" font-size="17" font-weight="600">No rule</text></g>
+</svg>
+<!-- end diagrams -->
+    <p id="hint">Select a question to pause there, or a leaf to follow its path.</p>
+  </div>
+  <section>
+    <div class="row controls">
+      <div class="heading" aria-live="polite"><div id="status"></div><p id="detail"></p></div>
+      <nav aria-label="Walk the path">
+        <button id="back">Back</button><button id="next">Next</button><button id="end">Finish</button>
+      </nav>
+    </div>
+    <div id="log" aria-label="Recorded steps and result"></div>
+  </section>
+</main>
+<footer><span>A simplified slice of Slack’s flowchart.</span><span>Generated from Scala traces · Works offline</span></footer>
+<script>
+const $ = id => document.getElementById(id)
+const initial = {muted:'false',dnd:'true',overrideDnD:'false',preference:'Mentions',directMessage:'false',mention:'true'}
+const names = {muted:'Muted',dnd:'In DnD',overrideDnD:'DnD override',preference:'Preference',directMessage:'Direct message',mention:'Mentioned'}
+const outcomes = {true:['Send','Some(true)'],false:['Suppress','Some(false)'],None:['No rule','None']}
+const fields = {}
+let tree, position = Infinity
+const children = n => [tree.get(n.id+'0'),tree.get(n.id+'1')]
+function path() {
+  const p=[tree.get('r')]
+  while (p.at(-1).field) {
+    const n=p.at(-1)
+    p.push(children(n).find(child=>child.answer===fields[n.field].value))
+  }
+  return p
+}
+function choose(n) {
+  position=n.id.length-1
+  while(n.id.length>1) {
+    const parent=tree.get(n.id.slice(0,-1))
+    fields[parent.field].value=n.answer
+    n=parent
+  }
+  update()
+}
+function update() {
+  const p=path(), stop=Math.min(position,p.length-1), n=p[stop]
+  const done=!n.field, shown=p.slice(0,stop+1)
+  for(const node of tree.values()) {
+    const active=shown.includes(node)
+    node.el.classList.toggle('on',active)
+    node.el.classList.toggle('off',!active)
+    node.el.classList.toggle('current',node===n)
+    if(node.edge) node.edge.setAttribute('class',active?'on':'off')
+  }
+  for(const [field,select] of Object.entries(fields)) {
+    const asked=p.slice(0,stop).some(q=>q.field===field)
+    select.parentElement.classList.toggle('used',asked)
+  }
+  const count=n.count===1?'1 rule':n.count+' rules'
+  $('status').textContent=done?outcomes[n.result][0]:names[n.field]+'?'
+  $('status').style.color=done?n.el.querySelector('text').getAttribute('fill'):'#5b306e'
+  $('detail').textContent=done?
+    stop+' question'+(stop===1?'':'s')+' asked. '+(n.result==='None'?'No path supplies a decision.':'One rule matched.'):
+    count+' left. Next answer is '+fields[n.field].selectedOptions[0].text+'.'
+  $('back').disabled=stop===0
+  $('next').textContent=done?'Replay':'Next'
+  $('end').disabled=done
+  $('log').replaceChildren()
+  const steps=shown.slice(1).map((child,i)=>p[i].field+'('+child.answer+')')
+  steps.push(done?outcomes[n.result][1]:'ask('+n.field+')')
+  for(const [i,step] of steps.entries()) {
+    if(i) $('log').append(Object.assign(document.createElement('span'),{textContent:i===steps.length-1?'→':'~'}))
+    $('log').append(Object.assign(document.createElement('code'),{textContent:step}))
+  }
+}
+function switchPolicy() {
+  const version=Number($('sixth').checked)
+  for(const svg of document.querySelectorAll('[data-version]')) {
+    svg.toggleAttribute('hidden',Number(svg.dataset.version)!==version)
+    if(svg.hasAttribute('hidden')) continue
+    tree=new Map([...svg.querySelectorAll('[data-id]')].map(el=>{
+      const d=el.dataset
+      return [d.id,{...d,count:Number(d.count),el,edge:svg.querySelector('[data-to="'+d.id+'"]')}]
+    }))
+  }
+  // Every field in this example has two possible values.
+  const total=2**Object.keys(fields).length
+  const missing=[...tree.values()].filter(n=>n.result==='None')
+    .reduce((sum,n)=>sum+total/2**(n.id.length-1),0)
+  $('coverage').textContent=tree.get('r').count+' rules · '+(total-missing)+' of '+total+' inputs covered'
+  position=Infinity
+  update()
+}
+for(const [field,name] of Object.entries(names)){
+  const label=document.createElement('label')
+  const select=fields[field]=document.createElement('select')
+  select.id=field
+  const options=field==='preference'?['Everything','Mentions']:['true','false']
+  for(const value of options) select.add(new Option(({true:'Yes',false:'No'})[value]||value,value))
+  select.value=initial[field]
+  select.onchange=()=>{position=Infinity;update()}
+  label.className='field'
+  label.append(Object.assign(document.createElement('span'),{textContent:name}),select)
+  $('fields').append(label)
+}
+for(const el of document.querySelectorAll('[data-id]')){
+  const d=el.dataset
+  const label=d.field?names[d.field]+'?':outcomes[d.result][0]
+  const entry=d.answer?'After '+d.answer+', ':''
+  el.setAttribute('role','button')
+  el.setAttribute('aria-label',entry+label)
+  el.setAttribute('tabindex','0')
+  el.onclick=()=>choose(tree.get(d.id))
+  el.onkeydown=e=>{
+    if(e.key==='Enter'||e.key===' '){e.preventDefault();el.onclick()}
+  }
+}
+$('reset').onclick=()=>{
+  for(const [name,value] of Object.entries(initial)) fields[name].value=value
+  $('sixth').checked=false
+  switchPolicy()
+}
+$('sixth').onchange=switchPolicy
+$('back').onclick=()=>{position=Math.min(position,path().length-1)-1;update()}
+$('next').onclick=()=>{position=position>=path().length-1?0:position+1;update()}
+$('end').onclick=()=>{position=Infinity;update()}
+switchPolicy()
+</script>
+</html>

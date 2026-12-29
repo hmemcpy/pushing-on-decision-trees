@@ -119,7 +119,16 @@ object Checks:
     println(s"Depth $depth: ana, cata, annotation, hylo, lazy/eager evaluation, insertion, no-op and path recovery passed.")
 
 @main def verifyAllDecisionTrees(args: String*): Unit =
-  if args.headOption.contains("--sudoku") then
+  if args.contains("--traces") then
+    import Slack.*, Slack.given
+    // Input for the README figures and offline explorer (docs/render.mjs).
+    val revised = Policy.checked(paths :+ overridePath).fold(e => sys.error(e.toString), identity)
+    for (name, rows) <- List("base" -> leaves, "revised" -> traces(revised.tree))
+        path <- rows
+    do
+      val steps = path.steps.map(s => s"${s.question}=${s.answer}")
+      println((Vector(name, path.result.fold("None")(_.toString)) ++ steps).mkString("\t"))
+  else if args.headOption.contains("--sudoku") then
     Sudoku.show(args.drop(1).mkString)
   else if args.contains("--play") then Akinator.play().unsafeRunSync()
   else if args.contains("--bonus") then

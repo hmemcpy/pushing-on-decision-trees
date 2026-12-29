@@ -67,7 +67,10 @@ object Checks:
     import Slack.*
     def unused[A]: IO[A] = IO.raiseError(new AssertionError("Read past a muted channel"))
     val lookups = Facts[IO](unused, IO.pure(true), unused, unused, unused, unused)
-    assert(policy.tree.foldMap(reader(lookups)).unsafeRunSync() == Some(false))
+    val read = reader(lookups)
+    assert(policy.fold(read).unsafeRunSync() == Some(false))
+    assert(policy.decide(read).unsafeRunSync() == Some(false))
+    assert(program.foldMap(read).unsafeRunSync() == Some(false))
 
   def deep(depth: Int): Unit =
     type L[R] = Layer[Probe, Int, R]
@@ -123,7 +126,7 @@ object Checks:
     import Slack.*, Slack.given
     // Input for the README figures and offline explorer (docs/render.mjs).
     val revised = Policy.checked(paths :+ overridePath).fold(e => sys.error(e.toString), identity)
-    for (name, rows) <- List("base" -> leaves, "revised" -> traces(revised.tree))
+    for (name, rows) <- List("base" -> leaves, "revised" -> revised.traces)
         path <- rows
     do
       val steps = path.steps.map(s => s"${s.question}=${s.answer}")

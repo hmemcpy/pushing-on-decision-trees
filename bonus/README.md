@@ -4,21 +4,67 @@
 
 ## One more rule
 
-Take the five notification paths from the walkthrough. Suppose I want to add a sixth. I can run `Policy.checked` again, but I've already got the old tree, complete with a count of the holes under each question. Why should adding a rule under Do Not Disturb affect the other half of the tree?
+Take the five notification paths from the walkthrough. How many rules are missing under `dnd`? If I add the sixth rule, can I update that answer without going anywhere near the other half of the tree?
 
-The `WriterT` interpreter gave us every path. To reuse an actual subtree I need to get my hands on its children. This time I'll interpret a question into a little tree with one labelled edge per possible answer. Each leaf holds its answer. As usual, `flatMap` replaces those leaves with the rest of the program.
+### Keep the forks
+
+The `WriterT` interpreter gave us every path. To reuse a subtree I'd like to get my hands on its children. Let's interpret a question into a little tree with one labelled edge per possible answer. Each edge leads to a leaf holding that answer.
 
 ```scala
-type Model = PartialTree[Fact, Boolean]
-val partial: Model = tabulate(policy.tree)
-assert(pathsToLeaves(partial) == traces(policy.tree))
+type Fork[R] = Branch[Fact, R]
+type Decision = Option[Boolean]
+type Model = Free[Fork, Decision]
+
+val partial: Model = policy.decide(branch[Fact])
+assert(pathsToLeaves(partial) == policy.traces)
 ```
 
-[`tabulate`](../src/Decisions.scala) uses `Free[Branch, A]` with the question type fixed. Each `Branch` holds the question and its finite vector of labelled children. A layer is either a leaf or one of these branches. [Slack](../src/Slack.scala) folds this layer into `Stats(questions, covered, missing)`. Keeping the result of that fold at *every* node gives us a `Cofree[L, Stats]`. Its head is the summary and its tail contains the annotated children. We can even assemble it one rule at a time.
+[`branch`](../src/Decisions.scala) uses the same `Finite` answers we used for enumeration. A `Branch` keeps the question and a `Vector[(X, R)]` of labelled children together. It knows how to `map` over the children. And what does `interpret` do with this little tree? It calls `flatMap(next)`, replacing each leaf with the rest of the policy. There's our leaf substitution from Act IV.
+
+If we've already got the deferred program, `tabulate(program)` does the same thing by interpreting it with `branch`. Either way we can now inspect a single layer.
 
 ```scala
-type L[R] = Layer[Fact, Option[Boolean], R]
+type L[R] = Either[Decision, Fork[R]]
+val first: L[Model] = partial.resume.swap
+```
+
+Cats puts the result on the right, hence the `swap`. We can call `resume` here because we have a `Functor[Fork]`.
+
+### Keep the answers, too
+
+Here's a fold I'd like to do just once.
+
+```scala
+case class Stats(questions: Int, covered: Int, missing: Int)
+
+val statistics = Algebra[L, Stats] {
+  case Left(Some(_)) => Stats(0, 1, 0)
+  case Left(None)    => Stats(0, 0, 1)
+  case Right(b) =>
+    val xs = b.edges.map(_._2)
+    Stats(1 + xs.map(_.questions).sum, xs.map(_.covered).sum, xs.map(_.missing).sum)
+}
+```
+
+I get `Stats(6, 5, 2)`. What happened to the answer for `dnd`? I had to calculate it to get the answer for `muted`, and then I threw it away!
+
+Let's keep the summary **and** the layer I just folded. The layer is the whole `Either`, so even a missing rule gets a summary. That's `Cofree[L, Stats]`.
+
+```scala
 type Annotated = Cofree[L, Stats]
+
+val cached = annotate[L, Model, Stats](partial)(statistics)
+assert(cached.head == Stats(6, 5, 2))
+val children: L[Annotated] = cached.tail.value
+```
+
+![Each node caches its Stats. Muted has six questions, five covered leaves and two holes. Its No child keeps the summary for DnD.](../docs/figures/annotations.svg)
+
+Remember the two piles? There's the one finished rule on the left and all four remaining rules on the right. Both holes are under `dnd`.
+
+[`annotate`](../src/Schemes.scala) folds the finite tree bottom up. It reads each child's `head` to compute the parent summary and stores the children themselves in `Eval.now`. We already did the work. We can even assemble the annotated tree directly, one rule at a time, using the very same algebra.
+
+```scala
 given statsEmbed: Embed[L, Annotated] = cachedEmbed(statistics)
 
 val original = compose[Fact, Boolean, Annotated](paths).toOption.get
@@ -30,7 +76,9 @@ val after = insert(original, overridePath).toOption.get
 
 ## Can an existing recursion scheme do that?
 
-Let's try a slightly different edit. [The classifier](../src/Titanic.scala) grows a tree from labelled passengers, then replaces some of its branches with predictions. Each node caches the cost of pruning and the smallest threshold (`minAlpha`) at which anything below it will change. If the threshold we're testing is lower, we can keep that whole subtree.
+Let's try a slightly different edit. [The classifier](../src/Titanic.scala) grows a tree from labelled passengers, then replaces some of its branches with predictions. This time the seed contains the passengers and the questions we haven't asked yet. At each fork we choose a question by information gain and split the passengers by their answers.
+
+Instead of counting holes, we count training errors (`risk`) and leaves. How many extra errors would I make per leaf removed if I replaced this whole subtree with a single prediction? That's `alpha`. Each node caches the smallest such value anywhere in its subtree, including itself (`minAlpha`). If the threshold we're testing is lower, we can keep that whole subtree.
 
 Run `scala-cli run . -- --bonus` from the repository root. The four schemes in [BonusSchemes.scala](BonusSchemes.scala) use the [finite-tree versions of `cata` and `hylo`](../src/Schemes.scala). These traverse every edge with `Eval` for stack safety.
 

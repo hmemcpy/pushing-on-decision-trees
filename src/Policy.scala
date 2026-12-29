@@ -1,41 +1,26 @@
-import cats.{Functor, Id, ~>}
-import cats.free.Free
-import higherkindness.droste.{Algebra, Coalgebra, Embed, Project, scheme}
-import Decisions.{Error, Path, Step}
+import cats.{Functor, Monad, ~>}
+import higherkindness.droste.{Algebra, Coalgebra, scheme}
+import higherkindness.droste.data.Fix
+import Decisions.{Error, Path, Step, answers, explain}
 
-/** A question and its continuation describe one layer of a Free program. */
+/** Unfold rules into a decision tree and fold it with a reader. */
 object Policy:
-  type Tree[Q[_], A] = Free[Q, A]
 
-  enum Layer[Q[_], A, R]:
-    case Done(value: A)
-    case Ask[Q[_], A, R, X](question: Q[X], next: X => R) extends Layer[Q, A, R]
-  import Layer.*
+  enum TreeF[Q[_], A, R]:
+    case Leaf(value: A)
+    case Node[Q[_], A, R, X](question: Q[X], next: X => R) extends TreeF[Q, A, R]
+  import TreeF.*
 
-  given [Q[_], A]: Functor[[R] =>> Layer[Q, A, R]] with
-    def map[R, B](layer: Layer[Q, A, R])(f: R => B): Layer[Q, A, B] = layer match
-      case Done(a) => Done(a)
-      case Ask(q, next) => Ask(q, next.andThen(f))
+  given [Q[_], A]: Functor[[R] =>> TreeF[Q, A, R]] with
+    def map[R, B](layer: TreeF[Q, A, R])(f: R => B): TreeF[Q, A, B] = layer match
+      case Leaf(a) => Leaf(a)
+      case Node(q, next) => Node(q, next.andThen(f))
 
-  given embed[Q[_], A]: Embed[[R] =>> Layer[Q, A, R], Tree[Q, A]] with
-    def algebra = Algebra {
-      case Done(a) => Free.pure(a)
-      case Ask(q, next) => Free.liftF(q).flatMap(next)
-    }
-
-  given project[Q[_], A]: Project[[R] =>> Layer[Q, A, R], Tree[Q, A]] with
-    def coalgebra = Coalgebra { tree =>
-      tree.foldStep[Layer[Q, A, Tree[Q, A]]](
-        a => Done(a),
-        q => Ask(q, a => Free.pure(a)),
-        [X] => (q: Q[X], next: X => Tree[Q, A]) => Ask(q, next)
-      )
-    }
-
-  def select[Q[_], A](read: Q ~> Id): Algebra[[R] =>> Layer[Q, A, R], A] =
+  // Id selects one answer. Writer records it. Vector follows every answer.
+  def interpret[Q[_], F[_]: Monad, A](ask: Q ~> F): Algebra[[R] =>> TreeF[Q, A, R], F[A]] =
     Algebra {
-      case Done(a) => a
-      case Ask(q, next) => next(read(q))
+      case Leaf(a)       => Monad[F].pure(a)
+      case Node(q, next) => Monad[F].flatMap(ask(q))(next)
     }
 
   type Rules[Q[_], A] = Vector[Path[Q, A]]
@@ -56,27 +41,52 @@ object Policy:
       val errors = unique.combinations(2).flatMap(pair => conflict(pair(0), pair(1)))
       errors.nextOption().toLeft(new Policy(unique))
 
+  // Act IV derives leaf substitution on the same Fix. No second tree in Policy.
+  object Fixed:
+    type Tree[Q[_], A] = Fix[[R] =>> TreeF[Q, A, R]]
+
+    def leaf[Q[_], A](a: A): Tree[Q, A] = Fix(Leaf(a))
+    def node[Q[_], A, X](q: Q[X], next: X => Tree[Q, A]): Tree[Q, A] =
+      Fix(Node(q, next))
+
+    extension [Q[_], A](tree: Tree[Q, A])
+      def flatMap[B](f: A => Tree[Q, B]): Tree[Q, B] =
+        val replace = Algebra[[R] =>> TreeF[Q, A, R], Tree[Q, B]] {
+          case Leaf(a)       => f(a)
+          case Node(q, next) => node(q, next)
+        }
+        scheme.cata(replace).apply(tree)
+
+    def ask[Q[_], X](q: Q[X]): Tree[Q, X] = node(q, x => leaf(x))
+
 /** The seed contains the unconsumed suffixes of compatible, read-once paths.
   * Steps are map keys. Questions and answers need stable equality and hash codes,
   * and equal questions must have the same answer type, as with Schema selectors.
   */
 final class Policy[Q[_], A] private (rules: Policy.Rules[Q, A]):
-  import Policy.*, Policy.given, Layer.*
-  type L[R] = Layer[Q, Option[A], R]
+  import Policy.*, Policy.given, TreeF.*
+  type L[R] = TreeF[Q, Option[A], R]
   type Seed = Rules[Q, A]
 
   private val grow = Coalgebra[L, Seed] { remaining =>
     remaining.headOption match
-      case None => Done(None)
+      case None => Leaf(None)
       case Some(rule) => rule.steps.headOption match
-        case None => Done(Some(rule.result))
+        case None => Leaf(Some(rule.result))
         case Some(first) =>
           val groups = remaining.groupMap(_.steps.head)(r => r.copy(steps = r.steps.tail))
           val q = first.question
-          Ask(q, answer => groups.getOrElse(Step(q, answer), Vector.empty))
+          Node(q, answer => groups.getOrElse(Step(q, answer), Vector.empty))
   }
 
-  // Mapping an Ask composes with next. Only the selected continuation runs.
-  lazy val tree: Tree[Q, Option[A]] = scheme.ana(grow).apply(rules)
-  def fold(read: Q ~> Id): Option[A] = scheme.cata(select[Q, Option[A]](read)).apply(tree)
-  def decide(read: Q ~> Id): Option[A] = scheme.hylo(select[Q, Option[A]](read), grow).apply(rules)
+  // Mapping a Node composes with next. Only the selected continuations run.
+  lazy val tree: Fix[L] = scheme.ana(grow).apply(rules)
+
+  def fold[F[_]: Monad](ask: Q ~> F): F[Option[A]] =
+    scheme.cata(interpret[Q, F, Option[A]](ask)).apply(tree)
+
+  def decide[F[_]: Monad](ask: Q ~> F): F[Option[A]] =
+    scheme.hylo(interpret[Q, F, Option[A]](ask), grow).apply(rules)
+
+  def traces(using Q ~> Finite): Vector[Path[Q, Option[A]]] =
+    decide(explain(answers[Q])).run.map((steps, result) => Path(steps, result))

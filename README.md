@@ -132,11 +132,41 @@ def read[A](q: Question[A], facts: Facts): A = q match
 
 There's our GADT. `Step(Question.Channel, true)` won't compile. Great!
 
-It also appears I've just written `Facts` three times.
-
 ### Haven't we met?
 
-Suppose I put the questions in a record. I'd have a `muted: Question[Boolean]` where I used to have a `muted: Boolean`, a `preference: Question[Preference]` where I used to have a `preference: Preference`... You can probably tell where this is going.
+Suppose I have the `Facts` for a particular message, but I won't let you see them. I'll answer any of the six questions, though. Have you lost any information?
+
+```scala
+// On my side
+val original = Facts(preference = Preference.Mentions, dnd = true)
+def answer[A](q: Question[A]): A = read(q, original)
+
+// On your side
+val copy = Facts(
+  preference    = answer(Question.Channel),
+  muted         = answer(Question.Muted),
+  dnd           = answer(Question.InDnD),
+  overrideDnD   = answer(Question.OverrideDnD),
+  directMessage = answer(Question.DirectMessage),
+  mention       = answer(Question.Mention)
+)
+
+assert(copy == original)
+```
+
+Well, that was a fairly lousy attempt at hiding my notification settings :)
+
+Look at the right-hand side of each assignment. What happens if we take away the calls to `answer`?
+
+| Field | Before asking | After asking |
+|---|---|---|
+| `preference` | `Question.Channel` | `Preference.Mentions` |
+| `muted` | `Question.Muted` | `false` |
+| `dnd` | `Question.InDnD` | `true` |
+
+I'd still like to use that very same constructor. Only now the `preference` field has to hold a `Question[Preference]` where it used to hold a `Preference`. And `muted` has to hold a `Question[Boolean]` where it used to hold a `Boolean`. And so on.
+
+The six fields are the same. What's changing is what we put around each field's type. Let's abstract over that.
 
 ```scala
 case class Facts[F[_]](
@@ -149,13 +179,35 @@ case class Facts[F[_]](
 )
 ```
 
-Abstract over the thing that changes. Stick `Id` in that hole and we have the facts we started with. Stick `Question` in there and we have all the questions. This is *higher-kinded data* (HKD).
+Stick Cats' `Id` in there and we have the facts we started with. Stick `Question` in there and we can finally do this.
 
-Hang on. All `Question.Muted` ever did in `read` was select the `muted` field. What if the question *was* the selector?
+```scala
+val q = Facts[Question](
+  preference    = Question.Channel,
+  muted         = Question.Muted,
+  dnd           = Question.InDnD,
+  overrideDnD   = Question.OverrideDnD,
+  directMessage = Question.DirectMessage,
+  mention       = Question.Mention
+)
+```
+
+This is *higher-kinded data* (HKD). We can use the same record for the questions and their answers.
+
+Hang on, though. I've just paired `Question.Channel` with `preference` again. Didn't I already do that in the pattern match in `read`?
+
+```scala
+case Question.Channel => facts.preference
+```
+
+All `Question.Channel` does is pick a field out of `Facts`. What if the question *was* the field selector?
 
 ```scala
 trait Question[A]:
   def extract[F[_]](facts: Facts[F]): F[A]
+
+val channel = new Question[Preference]:
+  def extract[F[_]](facts: Facts[F]) = facts.preference
 
 val muted = new Question[Boolean]:
   def extract[F[_]](facts: Facts[F]) = facts.muted
@@ -165,7 +217,17 @@ def reader[F[_]](facts: Facts[F]): Question ~> F =
     def apply[A](q: Question[A]): F[A] = q.extract(facts)
 ```
 
-Fix the record and the type of `read` falls right out. For any `A`, give me a `Question[A]` and I'll give you an `F[A]`. That's a natural transformation. We'll get rid of the remaining boilerplate in a bit. For now assume we've made one selector per field and called the resulting `Facts[Question]` record `q`.
+The pattern match is gone. Give `reader` a particular `Facts[Id]` and we're back to the little `answer` function we started with. For any `A`, give me a `Question[A]` and I'll give you an `A`. Generalize `Id` to `F` and I'll give you an `F[A]`. That's our natural transformation, `Question ~> F`.
+
+For now assume we've filled in `q` with these selectors. We'll get rid of the remaining boilerplate later.
+
+```scala
+val facts = Facts[Id](Preference.Mentions, false, true, false, false, false)
+val answer = reader(facts)
+
+assert(answer(q.preference) == facts.preference)
+assert(answer(q.muted)      == facts.muted)
+```
 
 ### Five rules
 
@@ -226,75 +288,39 @@ The arrows are a function! I don't even have to know how many there are. Give me
 
 There's a small problem. Follow `muted(false)`, `dnd(true)`, `overrideDnD(true)` in our five rules. Should I get a notification?
 
-I have absolutely no idea. I haven't written that rule yet. Returning `false` would be making a decision on my behalf. I'd like a leaf to hold an `Option[Boolean]`. Or, come to think of it, whatever I please. And there's nothing particularly Slack-ish about the questions either.
+I have absolutely no idea. I haven't written that rule yet. Returning `false` would be making a decision on my behalf.
 
 ![With DnD on, an override leads to an uncovered leaf, None. No override leads to a deliberate Some(false).](docs/figures/fork.svg)
+
+I could change `Leaf` to hold an `Option[Boolean]`. But why does the tree care what I put in a leaf? Let's do what Rob does and abstract over the thing that changes.
+
+```scala
+enum Tree[A]:
+  case Leaf(value: A)
+  case Node[A, X](question: Question[X], next: X => Tree[A]) extends Tree[A]
+
+val suppress: Tree[Option[Boolean]] = Tree.Leaf(Some(false))
+val missing:  Tree[Option[Boolean]] = Tree.Leaf(None)
+```
+
+There are two types in `Node` now. `X` is the answer to *this question*. `A` is the result of *the whole tree*. Ask about the channel preference and `X` is a `Preference`. Ask whether I'm muted and it's a `Boolean`. Either way I'm still waiting for an `Option[Boolean]` at the end.
+
+What else does `Tree` know about Slack?
+
+Well, `Question[X]` knows how to pick a field out of my notification settings. Does `Node` ever do that? All it cares about is that whatever I get back from the question is something I can pass to `next`. So let's keep the `X` and abstract over `Question`.
 
 ```scala
 enum Tree[Q[_], A]:
   case Leaf(value: A)
   case Node[Q[_], A, X](question: Q[X], next: X => Tree[Q, A])
       extends Tree[Q, A]
+
+type Notifications = Tree[Question, Option[Boolean]]
 ```
 
-### Squint a little
+### Where's the recursion?
 
-Look at that second argument to `Node`.
-
-```scala
-X => Tree[Q, A]
-```
-
-Where have I seen this before?
-
-```scala
-def flatMap[A](f: X => Tree[Q, A]): Tree[Q, A]  // on Tree[Q, X]
-```
-
-Well, what would it mean to `flatMap` a tree? Replace every leaf with another tree!
-
-```scala
-import Tree.*
-
-extension [Q[_], A](tree: Tree[Q, A])
-  def flatMap[B](f: A => Tree[Q, B]): Tree[Q, B] = tree match
-    case Leaf(a)       => f(a)
-    case Node(q, next) => Node(q, x => next(x).flatMap(f))
-```
-
-What's the simplest tree I can build out of a question? Ask it and return whatever I get back.
-
-```scala
-def ask[Q[_], X](q: Q[X]): Tree[Q, X] = Node(q, x => Leaf(x))
-```
-
-And now for the fun bit. Substitute `ask(q)` into `flatMap`.
-
-```scala
-ask(q).flatMap(next)
-// Node(q, x => Leaf(x).flatMap(next))
-// Node(q, x => next(x))
-```
-
-That's our `Node(q, next)`! Every tree we can write is either a `pure` value or a lifted instruction followed by a `flatMap`. And we haven't asked for a single thing of `Q`.
-
-![Before flatMap, asking Muted returns true or false. Afterwards the true leaf becomes Suppress and the false leaf becomes the next question, In DnD.](docs/figures/bind.svg)
-
-At about this point a bell went off. Rúnar Bjarnason gets here by way of the Gang of Four in [*The Interpreter Pattern Revisited*](https://www.youtube.com/watch?v=hmX2s3pe_qk). I got here trying to find out why Slack was beeping at me.
-
-We've just implemented a free monad.
-
-```scala
-import cats.free.Free
-
-type Tree[Q[_], A] = Free[Q, A]
-```
-
-Cats represents the binds differently. We can happily throw away our implementation and use `Free.pure` and `Free.liftF(q).flatMap(next)` for the two cases.
-
-### About that seed
-
-I still don't have a tree.
+There's one more thing we can abstract over. It's a little easier to see if we actually try to build the tree.
 
 Let's do this by hand. All five paths start with `muted`. Put the paths starting with `muted(true)` in one pile and those starting with `muted(false)` in another. Cross the first step off every path.
 
@@ -306,105 +332,166 @@ Oh. I have exactly the same problem I started with, only smaller.
 
 **The seed is the remaining rules.** The facts come in later, when we want to follow one particular path.
 
-There's an assumption hiding in “all of which”. What if one rule wants to ask about `dnd` next and another wants to ask about `mention`? Both might be sensible business rules. They don't describe paths through the same ordered tree. I don't want the order in which I happened to write them to settle the matter.
+<details>
+<summary>What if two rules disagree about the next question?</summary>
+
+What if one rule wants to ask about `dnd` next and another wants to ask about `mention`? Both might be sensible business rules. They don't describe paths through the same ordered tree. I don't want the order in which I happened to write them to settle the matter.
 
 Here's a handy way to check this. Lay two rules side by side and find the first step where they differ. They'd better be taking *different arrows out of the same diamond*. If one stops while the other keeps going, we've put both a leaf and a question in the same spot. If they finish together, their outcomes have to agree.
 
 For five distinct rules that's ten pairs to check up front. In the runnable version, `Policy.checked` collapses identical rules, checks the pairs and makes sure each field appears at most once on a path. We're reading a fixed snapshot of the world.
 
-### One layer at a time
+</details>
 
-I'd like to write the bit that splits the pile without having to write the recursion. Look at `Node` again. The only place the tree mentions itself is in the return type of `next`. What if, for the time being, I put the next pile there instead?
+I'd like to write just the bit that splits the pile. Let's try it for `muted`.
 
 ```scala
-enum Layer[R]:
-  case Done(result: Option[Boolean])
-  case Ask[R, X](question: Question[X], next: X => R) extends Layer[R]
-
-import Layer.*
 type Seed = Vector[Rule]
 
-def grow(remaining: Seed): Layer[Seed] =
+def afterMuted(answer: Boolean): Seed =
+  paths.collect {
+    case Rule(head +: rest, result) if head == Step(q.muted, answer) =>
+      Rule(rest, result)
+  }
+
+assert(afterMuted(false).size == 4)
+```
+
+Can I stick `afterMuted` in `Node(q.muted, afterMuted)`?
+
+```scala
+// required: Boolean => Tree[Question, Option[Boolean]]
+// found:    Boolean => Vector[Rule]
+```
+
+Didn't we just give `Tree` a type parameter for this? Try `Tree[Question, Vector[Rule]]`. That puts the rules in the *leaves*. I'm still on the hook for a tree after every answer!
+
+This is the bit I remember from Rob's talk. In his [`Prof` to `ProfF` example](https://github.com/tpolecat/cofree/blob/afe11f23ab5d11b94c180347b47ddfd3c59b6c85/tut/slides.html#L243-L255) the recursive occurrence was in `students: List[Prof]`. He put a type parameter there instead. Ours is hiding in the return type of `next`.
+
+```scala
+// next: X => Tree[Q, A]
+// next: X => R
+
+enum TreeF[Q[_], A, R]:
+  case Leaf(value: A)
+  case Node[Q[_], A, R, X](question: Q[X], next: X => R)
+      extends TreeF[Q, A, R]
+```
+
+There's no `TreeF` inside `next` anymore. I can finally describe the first fork and stop there.
+
+```scala
+type Decision = Option[Boolean]
+type NotificationF[R] = TreeF[Question, Decision, R]
+
+val first: NotificationF[Seed] = TreeF.Node(q.muted, afterMuted)
+```
+
+### Can I have my tree back?
+
+If I can put anything I like in `R`, presumably I can put the tree itself back in there?
+
+```scala
+type Notifications = NotificationF[Notifications]  // illegal cyclic type reference
+```
+
+Ah. Scala won't let me write a recursive type alias. It will, however, let me write a recursive *class*.
+
+```scala
+case class Notifications(unfix: NotificationF[Notifications])
+```
+
+And what's Slack doing in there? One more time...
+
+```scala
+case class Fix[F[_]](unfix: F[Fix[F]])
+
+type Notifications = Fix[NotificationF]
+```
+
+Expand `unfix` for a `Fix[NotificationF]` and you get `NotificationF[Fix[NotificationF]]`. In other words, `next` returns another `Notifications`. There's our recursive tree again.
+
+### Unfold the rules into a tree (`ana`)
+
+Let's generalize `afterMuted` to whichever question comes next. A pile of rules goes in. Out comes either a leaf or a question whose answers give us smaller piles. That's our *coalgebra*.
+
+```scala
+import TreeF.*
+import higherkindness.droste.{Algebra, Coalgebra, scheme}
+
+// The rules have been checked. All paths here agree on the next question, if any.
+val grow = Coalgebra[NotificationF, Seed] { remaining =>
   remaining.headOption match
-    case None => Done(None)
+    case None => Leaf(None)
     case Some(rule) => rule.steps.headOption match
-      case None => Done(Some(rule.result))
+      case None => Leaf(Some(rule.result))
       case Some(first) =>
         val groups = remaining.groupMap(_.steps.head)(r => r.copy(steps = r.steps.tail))
         val q = first.question
-        Ask(q, answer => groups.getOrElse(Step(q, answer), Vector.empty))
+        Node(q, answer => groups.getOrElse(Step(q, answer), Vector.empty))
+}
 ```
 
 I'm using `Step` as a map key here. For this to work, the questions and answers need stable equality and hash codes. We use the *same* selector from `q` everywhere and our answers are Booleans and enum cases. Two freshly allocated functions that happen to select the same field wouldn't do.
 
 Those two `None`s are worth a second look. An empty **pile** means I took an arrow for which nobody wrote a rule. An empty **path** means I matched a rule all the way to the end.
 
-I can now replace `R` with a tree, a pile of rules or, for that matter, the final answer. How do I go from one to the other?
+I'd like to take each of those smaller piles and do the same thing again. How do I apply a function to whatever's sitting in `R`? Well, there's only one place it can be.
 
 ```scala
-def map[R, B](layer: Layer[R])(f: R => B): Layer[B] = layer match
-  case Done(a)      => Done(a)
-  case Ask(q, next) => Ask(q, next.andThen(f))
+given [Q[_], A]: cats.Functor[[R] =>> TreeF[Q, A, R]] with
+  def map[R, B](t: TreeF[Q, A, R])(f: R => B): TreeF[Q, A, B] = t match
+    case Leaf(a)       => Leaf(a)
+    case Node(q, next) => Node(q, next.andThen(f))
 ```
 
-There's our `Functor`. Pay attention to that `andThen`. Composing two functions doesn't call either of them.
+The `[R] =>>` is a Scala 3 type lambda. Hold `Q` and `A` fixed and leave just the recursive position open. Neither the question nor the result has any bearing on how we implement `map`, so this works for any `Q` and `A`, including our `NotificationF`.
 
-### Unfold the rules into a tree (`ana`)
-
-Given a layer whose children are already trees, I know how to make a tree. We worked that one out a few paragraphs ago.
+There's our `Functor`. And we're done! [Droste](https://github.com/higherkindness/droste) already has the standard **unfold**, or *anamorphism* (`ana`). Let's use its `Fix` in place of the one we just wrote.
 
 ```scala
-type Decision = Option[Boolean]
-type T = Free[Question, Decision]
+import higherkindness.droste.data.Fix
 
-def embed(layer: Layer[T]): T = layer match
-  case Done(a)      => Free.pure(a)
-  case Ask(q, next) => Free.liftF(q).flatMap(next)
-
-def ana(seed: Seed): T =
-  embed(map(grow(seed))(ana))
+val build: Seed => Fix[NotificationF] = scheme.ana(grow)
+val fixed = build(paths)
 ```
 
-Remember those two piles? `grow` splits the rules once. `ana` says “do the same thing with each pile”. That's an **unfold**, or *anamorphism*. `grow` is its coalgebra.
-
-Thanks to `andThen` we've only had to split the first pile so far. The rest of the work is sitting in the continuation.
+Remember those two piles? `grow` splits the rules once. `ana` says “do the same thing with each pile” and wraps the result in `Fix`. And thanks to `next.andThen` we've only split the first pile so far. Composing two functions doesn't call either of them.
 
 ### Fold the tree into a decision (`cata`)
 
-Give me the facts and I can tell you which arrow to follow. If you tell me the answer waiting at the end of that arrow, we're done.
+Now, am I getting a notification?
+
+Suppose I'm at `muted`. If you give me the facts I can tell you which arrow to follow. And if that arrow already gives me a `Decision`, I'm done. What would it take to make `next` a `Boolean => Decision`?
 
 ```scala
-def select(read: Question ~> Id)(layer: Layer[Decision]): Decision =
-  layer match
-    case Done(a)      => a
-    case Ask(q, next) => next(read(q))
+def select(read: Question ~> Id) = Algebra[NotificationF, Decision] {
+  case Leaf(a)       => a
+  case Node(q, next) => next(read(q))
+}
 ```
 
-That's the algebra. To fold the tree, I need the other direction of `embed`. Cats' `foldStep` lets me look at a `Free` program one instruction at a time. The middle case handles a question lifted on its own, where the answer *is* the result.
+Remember the `R` we pulled out of `next`? Look at what happens to that one arrow as we go.
 
-```scala
-def project(tree: T): Layer[T] =
-  tree.foldStep[Layer[T]](
-    a => Done(a),
-    q => Ask(q, a => Free.pure(a)),
-    [X] => (q: Question[X], next: X => T) => Ask(q, next)
-  )
+| At the `muted` fork | Type of `next` |
+|---|---|
+| Split the rules | `Boolean => Seed` |
+| Unfold into a tree | `Boolean => Fix[NotificationF]` |
+| Fold into a decision | `Boolean => Decision` |
 
-def cata(tree: T)(read: Question ~> Id): Decision =
-  select(read)(map(project(tree))(child => cata(child)(read)))
-```
+That last row is the interesting one. Given a function from a tree to a decision, our `map` will happily compose it with `next`. Now I can pass the answer to `next` and get a decision back. And at a leaf I already have one.
 
-And there's our **fold**, or *catamorphism* (`cata`). Where `grow` turned a pile of rules into one layer, `select(read)` takes one layer and gives me back a decision. It only calls `next` for the answer it got from `read`.
+That's our *algebra*. Droste supplies the recursion again, this time with a **fold**, or *catamorphism* (`cata`).
 
-Let's try the last row of the table.
+Let's try the DnD example.
 
 ```scala
 val facts = Facts[Id](Mentions, muted = false, dnd = true,
   overrideDnD = false, directMessage = false, mention = true)
 
 val read = reader(facts)
-val tree = ana(paths)
-cata(tree)(read)  // Some(false)
+val fold: Fix[NotificationF] => Decision = scheme.cata(select(read))
+fold(fixed)  // Some(false)
 ```
 
 I'm mentioned, but I'm in Do Not Disturb. We never even got around to asking about the mention.
@@ -435,28 +522,19 @@ Open <a href="docs/index.html">docs/index.html</a> in a browser. On GitHub, use 
 
 Do I actually have to build the tree?
 
-Look at what `cata(ana(paths))(read)` does. As soon as `ana` wraps a layer in `Free`, `cata` takes it apart again. What if I just handed the layer straight to `select` after mapping the very same operation over the next pile?
+Look at `fold(build(paths))`. As soon as the unfold wraps a step in `Fix`, the fold unwraps it. What if we just handed the output of `grow` to `select(read)`, recursively doing the same thing with the remaining rules?
 
 ```scala
-def hylo(seed: Seed)(read: Question ~> Id): Decision =
-  select(read)(map(grow(seed))(rest => hylo(rest)(read)))
+val run: Seed => Decision = scheme.hylo(select(read), grow)
+
+assert(run(paths) == fold(build(paths)))
 ```
 
-We've just **fused the unfold and the fold**. Same `grow`, same `select(read)`. The pile of rules goes in, a decision comes out, and we never build the `Free` in between.
+We've just **fused the unfold and the fold**. Same `grow`, same `select(read)`. The pile of rules goes in, a decision comes out, and we never build a tree in between.
 
 That's a *hylomorphism*. There's my `hylo`. Took me long enough :)
 
-![Unfold (ana) turns the rules into a tree. Fold (cata) uses the facts to reach Suppress. Fusing the two (hylo) reaches Suppress directly from the same rules and facts.](docs/figures/fusion.svg)
-
-In the runnable version [Droste](https://github.com/higherkindness/droste) supplies all three recursions. We abstract over the question family and the type of the result, wrap `grow` and `select` in `Coalgebra` and `Algebra` and give Droste the `Embed` and `Project` instances above. Here are the three calls, with the types filled in.
-
-```scala
-val build: Seed => T      = scheme.ana(grow)
-val fold: T => Decision   = scheme.cata(select(read))
-val run: Seed => Decision = scheme.hylo(select(read), grow)
-
-assert(fold(build(paths)) == run(paths))
-```
+![Unfold the rules into Fix with ana and fold with cata, or fuse the two with hylo. Both suppress the DnD notification.](docs/figures/fusion.svg)
 
 Both versions ask just one question on a muted channel. That's the doing of `next.andThen`. We already had that before we fused anything.
 
@@ -464,13 +542,9 @@ One wrinkle. Holding on to the result of `ana` keeps the first split, but a func
 
 ## Act III. Why didn't I get a notification?
 
-I did go to all that trouble to get a `Free`, though. Can I do anything useful with it?
+I got `Some(false)`. Was I muted? Was it Do Not Disturb? Did Slack get as far as checking whether I was mentioned?
 
-```scala
-tree.foldMap(reader(facts))  // Some(false)
-```
-
-Well, yes. I wrote out the `cata` to see how it fuses with `ana`. When I already have a program to run, Cats gives me a stack-safe interpreter. And now I get to choose what to interpret the questions *into*. So far I've used `Id`. What would I have to change to get a log of the questions and answers?
+I knew the answer a minute ago, when I was following the arrows. Let's write down each question and the answer I gave it.
 
 ```scala
 import cats.data.Writer
@@ -482,11 +556,50 @@ def explain(read: Question ~> Id): Question ~> Trace =
     def apply[A](q: Question[A]): Trace[A] =
       val answer = read(q)
       Writer(Vector[Step[?]](Step(q, answer)), answer)
+```
 
-val (steps, decision) = tree.foldMap(explain(read)).run
-// Vector(Step(muted,false), Step(dnd,true), Step(overrideDnD,false))
+Can I pass `explain(read)` to `select`?
+
+```scala
+// required: Question ~> Id
+// found:    Question ~> Trace
+```
+
+Ah. At a `Node`, `read(q)` used to give me an `X`. Now I've got a `Trace[X]`. And if I want to keep the log from the rest of the tree, `next` will have to return a `Trace[Decision]` as well.
+
+```scala
+def traced(ask: Question ~> Trace) = Algebra[NotificationF, Trace[Decision]] {
+  case Leaf(a)       => Writer.value(a)
+  case Node(q, next) => ask(q).flatMap(next)
+}
+```
+
+What did I actually use of `Writer` here? I didn't even look at the log! I need to put a value in a `Trace` and I need `flatMap`. Abstract over the thing that changes.
+
+```scala
+import cats.Monad
+
+def interpret[F[_]: Monad](ask: Question ~> F) = Algebra[NotificationF, F[Decision]] {
+  case Leaf(a)       => Monad[F].pure(a)
+  case Node(q, next) => Monad[F].flatMap(ask(q))(next)
+}
+```
+
+Put `Id` back in. `pure(a)` is just `a` and `flatMap(ask(q))(next)` is `next(ask(q))`. There's our `select` again.
+
+What happens to `hylo`? Absolutely nothing. The result of our fold happens to be an `F[Decision]`. We can still fuse it with the very same unfold.
+
+```scala
+def decide[F[_]: Monad](ask: Question ~> F): F[Decision] =
+  scheme.hylo(interpret(ask), grow).apply(paths)
+
+assert(decide(read) == Some(false))
+val (steps, decision) = decide(explain(read)).run
+// muted(false), dnd(true), overrideDnD(false)
 // Some(false)
 ```
+
+![The same DnD path interpreted with Id returns Suppress. Writer also keeps the three steps that produced it.](docs/figures/explain.svg)
 
 Wait a minute.
 
@@ -496,7 +609,7 @@ assert(decision.map(b => Rule(steps, b)) == Some(inDnD ~ q.overrideDnD(false) ~>
 
 For a covered path, the output of my interpreter gives me back the very rule I gave the tree builder! Even the monoid `Writer` used to put the log together is the one we used to compose the path.
 
-If looking up a setting requires a trip to the database, I can put the lookups in a `Facts[IO]` and pass `reader(lookups)` to `foldMap`. Same tree. A muted channel still only runs the lookup for `muted`.
+If looking up a setting requires a trip to the database, I can put the lookups in a `Facts[IO]` and call `decide(reader(lookups))` to get an `IO[Decision]`. A muted channel still only runs the lookup for `muted`.
 
 ### Can I have *all* my rules back?
 
@@ -509,7 +622,7 @@ val booleans = Finite(Vector(true, false))
 val preferences = Finite(Preference.values.toVector)
 ```
 
-Given a `Facts[Finite]`, our old friend `reader` would give me a `Question ~> Finite`. Peel off the wrapper and I have a `Question ~> Vector`. What happens if I pass *that* to `foldMap`?
+Given a `Facts[Finite]`, our old friend `reader` would give me a `Question ~> Finite`. Peel off the wrapper and I have a `Question ~> Vector`. What happens if I pass *that* to `decide`?
 
 ```scala
 val domain = reader(Facts[Finite](preferences, booleans, booleans, booleans, booleans, booleans))
@@ -517,7 +630,7 @@ val domain = reader(Facts[Finite](preferences, booleans, booleans, booleans, boo
 val answers = new (Question ~> Vector):
   def apply[A](q: Question[A]): Vector[A] = domain(q).values
 
-tree.foldMap(answers)
+decide(answers)
 // Vector(Some(false), None, Some(false), Some(true), Some(true), Some(true), None)
 ```
 
@@ -539,10 +652,10 @@ def explain[F[_]: Functor](ask: Question ~> F): Question ~> Traced[F] =
       WriterT(ask(q).map(a => (Vector[Step[?]](Step(q, a)), a)))
 ```
 
-The `[A] =>>` is Scala 3's type lambda. With `F` fixed, we still need a type constructor that takes the answer type `A`. Put `Id` back in and we're exactly where we started. Put `Vector` in and we get a separate log for every possible way through the tree.
+Put `Id` back in and we're exactly where we started. Put `Vector` in and we get a separate log for every possible way through the tree.
 
 ```scala
-val leaves = tree.foldMap(explain(answers)).run
+val leaves = decide(explain(answers)).run
 val covered = leaves.collect { case (steps, Some(b)) => Rule(steps, b) }
 
 assert(leaves.size == 7)
@@ -595,7 +708,13 @@ given (Fact ~> Finite) =
 
 `gatherGivens` fills in the record from a `Finite[Boolean]` and a `Finite[Preference]`. The latter is derived from the singleton cases of the enum.
 
-Take our DnD rule again. If I were doing this by hand I'd write
+Remember how you reconstructed my notification settings by asking me all six questions? That's exactly what `fields` does. Give it a way to answer each question and it fills in the record.
+
+```scala
+assert(fields(reader(facts)) == facts)
+```
+
+This time I'd like the answer to each question to be a test. Take our DnD rule again. If I were doing this by hand I'd write
 
 ```scala
 val any = HKD[Facts].pure[UnaryTest]([A] => () => it.catchAll[A])
@@ -613,6 +732,141 @@ We can check this for all 64 inputs. Of course, if all I'd wanted was a decision
 
 And I finally know what to use as the seed.
 
+## Act IV. Can I decide later?
+
+A small confession. We could already do that. I can hang on to `fixed` and fold it when I have the facts.
+
+But say I want to hand you a program you can stick in a `for` comprehension. You might want to ask another question if my policy comes back with `None`. I'd rather you didn't have to learn about my five rules, `TreeF` or Droste to do that.
+
+Look at the signature we ended up with.
+
+```scala
+def decide[F[_]: Monad](ask: Question ~> F): F[Decision]
+```
+
+So far every interpreter has supplied answers. What if, when asked a question, I simply *give you the question back*?
+
+Well, almost. If I give you `q.muted`, you'll also need to know what to do with the `Boolean` you get back. I need a way to say “ask this question”, a way to return a result and a way to say what happens next.
+
+### Squint a little
+
+I think we've written this already.
+
+```scala
+type Tree[Q[_], A] = Fix[[R] =>> TreeF[Q, A, R]]
+
+def leaf[Q[_], A](a: A): Tree[Q, A] = Fix(Leaf(a))
+def node[Q[_], A, X](q: Q[X], next: X => Tree[Q, A]): Tree[Q, A] =
+  Fix(Node(q, next))
+
+def ask[Q[_], X](q: Q[X]): Tree[Q, X] = node(q, x => leaf(x))
+```
+
+`ask(q.muted)` is a fairly boring tree. Ask whether I'm muted and return the answer. How do I attach the rest of the policy to it? Have another look at the type of `next`.
+
+```scala
+X => Tree[Q, A]
+```
+
+Where have I seen this before?
+
+```scala
+def flatMap[A](f: X => Tree[Q, A]): Tree[Q, A]  // on Tree[Q, X]
+```
+
+Replace the `true` leaf with the decision to suppress the notification and the `false` leaf with the whole subtree starting at `dnd`.
+
+![Binding the continuation to ask(q.muted) replaces the true leaf with Suppress and the false leaf with the next question, In DnD.](docs/figures/bind.svg)
+
+We've already folded a tree into a decision. Can I fold it into *another tree*?
+
+```scala
+extension [Q[_], A](tree: Tree[Q, A])
+  def flatMap[B](f: A => Tree[Q, B]): Tree[Q, B] =
+    val replace = Algebra[[R] =>> TreeF[Q, A, R], Tree[Q, B]] {
+      case Leaf(a)       => f(a)
+      case Node(q, next) => node(q, next)
+    }
+    scheme.cata(replace).apply(tree)
+
+val rebuilt = ask(q.muted).flatMap(answer => build(afterMuted(answer)))
+```
+
+That's it! The fold has already arranged for `next` to give me a `Tree[Q, B]`. All I do at a node is put it back together. At a leaf, `f` tells me what to put there instead.
+
+And now for the fun bit. Substitute `ask(q)` into `flatMap`.
+
+```scala
+ask(q).flatMap(next)
+// node(q, x => leaf(x).flatMap(next))
+// node(q, x => next(x))
+```
+
+That's our `node(q, next)`! Every tree is either a pure value or a lifted question followed by a `flatMap`. And we haven't asked for a single thing of `Q`.
+
+At about this point a bell went off. Rúnar Bjarnason gets here by way of the Gang of Four in [*The Interpreter Pattern Revisited*](https://www.youtube.com/watch?v=hmX2s3pe_qk). I got here trying to find out why Slack was beeping at me.
+
+We've just rediscovered the **free monad**.
+
+### One more interpreter
+
+I'll spare you my implementation of `tailRecM`. Cats already has `Free[Question, A]`, with `Free.pure` for `leaf` and `Free.liftF` for `ask`. There's even a natural transformation that lifts each question for us.
+
+```scala
+import cats.free.Free
+
+type Program[A] = Free[Question, A]
+val later: Question ~> Program = Free.liftK[Question]
+
+val program: Program[Decision] = decide(later)
+```
+
+I particularly like what happened here. We went to all this trouble to get rid of the intermediate tree and then asked `hylo` to build us a program! Expand the two cases of `interpret(later)` and you'll see why.
+
+```scala
+// Leaf(a)       => Free.pure(a)
+// Node(q, next) => Free.liftF(q).flatMap(next)
+```
+
+There's the tree we just derived. And here's all you need to do with it.
+
+```scala
+assert(program.foldMap(read) == decide(read))
+assert(program.foldMap(explain(read)).run == (steps, decision))
+assert(program.foldMap(explain(answers)).run == leaves)
+```
+
+![Interpret the rules directly with the reader, or defer the questions with Free.liftK and supply the reader to foldMap later. Both reach Suppress.](docs/figures/defer.svg)
+
+In the runnable version, `policy` holds the checked rules and `Fact` is our question type. So the whole thing is `policy.decide(Free.liftK[Fact])`. We didn't have to teach the tree builder anything about `Free`.
+
+## Epilogue. What happened to `Fix`?
+
+Take a functor `F` describing a fork in a tree. If I can either return an `A` or give you another fork, one layer looks like `Either[A, F[R]]`. Put the recursion back in and we get the usual inductive definition of `Free`.
+
+```scala
+type FreeTree[F[_], A] = Fix[[R] =>> Either[A, F[R]]]
+```
+
+But our `Question` wasn't a functor! Have a look at `Node(q, next)`. We kept a `Q[X]` together with an `X => R` for some `X`, which gave us somewhere to compose a function. That's the functor in our tree. We never had to map over a question.
+
+What if I want an `A` **and** a layer? Say I want to keep the result of a fold at every node.
+
+```scala
+import cats.Eval
+
+// Free     Either[A, F[R]]
+// Cofree   (A, F[R])
+
+case class Cofree[F[_], A](head: A, tail: Eval[F[Cofree[F, A]]])
+```
+
+The sum becomes a product. The fixed points are dual too. In the usual mathematical definitions, `Free` takes the least fixed point and `Cofree` the greatest, so a `Cofree` can keep going forever. Cats suspends the tail in `Eval`.
+
+There's a catch if we want to annotate *our* tree. A fork always has children. Where do we stop? We need to keep the decision at the leaves, so the layer we're annotating is the **whole** `Either[Decision, Fork[R]]`. Our summary sits alongside it, even at a leaf with no rule.
+
+Remember the sixth rule? I'd like to know how many holes are left under each question without having to count them all over again. That's where [the bonus chapter](bonus/README.md) picks up.
+
 ## Running it
 
 Once `Tree` takes a `Q` and an `A`, there's no reason to hardcode Slack into the steps and rules either. Here's how the earlier examples line up with the runnable code, where the selectors are called `Fact`.
@@ -622,8 +876,8 @@ case class Step[Q[_], X](question: Q[X], answer: X)
 case class Path[Q[_], A](steps: Vector[Step[Q, ?]], result: A)
 type Rule = Path[Fact, Boolean]
 
-val policy = Policy.checked(paths)  // Either[Error, Policy[Fact, Boolean]]
-policy.map(_.decide(read))         // Right(Some(false))
+val checked = Policy.checked(paths)  // Either[Error, Policy[Fact, Boolean]]
+checked.map(_.decide(read))         // Right(Some(false))
 ```
 
 Run these from the repository root with [Scala CLI](https://scala-cli.virtuslab.org/).
@@ -634,8 +888,10 @@ scala-cli run . -- --tables     # render the five rows as Markdown
 scala-cli run . -- --deep       # also exercise the finite tree machinery at depth 10,000
 ```
 
-Start with [the five rules](src/Slack.scala) and [the unfold and fold](src/Policy.scala). The [selectors](src/Schema.scala), [tracing and tabulation](src/Decisions.scala) and [table export](src/Tables.scala) are shared. The code keeps only the final versions of the types.
+Start with [the five rules](src/Slack.scala) and [the unfold and fold](src/Policy.scala). `Policy.Fixed` contains the `cata` derivation of `flatMap`. The Slack example uses Cats when it wants to defer the questions. The [selectors](src/Schema.scala), [tracing and tabulation](src/Decisions.scala), [annotations](src/Schemes.scala) and [table export](src/Tables.scala) are shared.
+
+The `--deep` check exercises the finite branches from the bonus chapter. The direct `cata` and `hylo` on our six-field Slack policy use the call stack with strict interpreters such as `Id`.
 
 The [interactive tree](docs/index.html) runs offline. To regenerate the figures and both trees from the Scala traces, run `scala-cli run . -- --traces | node docs/render.mjs`.
 
-[One more rule](bonus/README.md) looks at editing an already annotated tree and reusing untouched subtrees. There's also a [Haskell version](haskell/README.md).
+[One more rule](bonus/README.md) looks at editing an already annotated tree and reusing untouched subtrees. The [Haskell examples](haskell/README.md) use explicit finite branches and also keep the earlier expression and tagless-final experiments.

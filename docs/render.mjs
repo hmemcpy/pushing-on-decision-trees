@@ -131,22 +131,55 @@ save('fork',820,206,
   down(413,43,614,132,'false')+leaf(209,132,'None')+leaf(614,132,'false')+
   text(209,178,'None',colors.None[1],16)+text(614,178,'Some(false)',colors.false[1],16))
 
-// Substitute a continuation for each answer of ask(muted).
+// Substitute a continuation for each answer of ask(q.muted).
 save('bind',820,210,
-  text(167,25,'ask(muted)',plum,17)+text(643,25,'ask(muted).flatMap(next)',plum,17)+
+  text(167,25,'ask(q.muted)',plum,17)+text(643,25,'ask(q.muted).flatMap(next)',plum,17)+
   [167,643].map(x=>question(x,73,'Muted?',145,true)+down(x,73,x-86,167,'true')+down(x,73,x+86,167,'false')).join('')+
   rect(81,167,114,37,'#eee8f4','none',19)+text(81,167,'true')+
   rect(253,167,114,37,'#eee8f4','none',19)+text(253,167,'false')+
   right(341,460,103,'flatMap')+leaf(557,167,'false')+question(729,167,'In DnD?',139))
 
-save('fusion',820,216,
-  text(82,57,'Rules')+text(82,158,'Rules')+
-  right(135,317,57,'Unfold (ana)')+question(410,57,'Tree (Free)',162,true)+
-  right(503,660,57,'Fold (cata)')+leaf(738,57,dnd.result)+
-  text(226,79,'grow',ink,15,500)+text(582,79,'select(read)',ink,15,500)+
-  line('M24 108 H796','#dfdae1',1)+
-  right(135,660,158,'Fuse the unfold and the fold (hylo)')+leaf(738,158,dnd.result)+
-  text(397,181,'No intermediate tree',ink,15,500))
+// Show fusion before introducing effects or a deferred program.
+const divider = line('M24 105 H796','#dfdae1',1)
+save('fusion',820,212,
+  text(82,54,'Rules')+right(135,317,54,'Unfold (ana)')+
+  question(410,54,'Fix',162,true)+right(503,660,54,'Fold (cata)')+leaf(738,54,dnd.result)+
+  text(226,77,'grow',ink,15,500)+text(582,77,'select(read)',ink,15,500)+divider+
+  text(82,158,'Rules')+right(135,660,158,'Fuse the unfold and the fold (hylo)')+
+  leaf(738,158,dnd.result)+text(397,181,'Same grow and select(read), no intermediate tree',ink,15,500))
+
+// The Writer log is precisely the path we supplied as a rule.
+captioned('explain',171,'Why was it suppressed?', 'The same decision, with a log of the answers',
+  text(71,38,'Id',plum)+right(131,659,38,'decide(read)')+leaf(738,38,dnd.result)+
+  text(71,117,'Writer',plum)+rect(393,117,526,65,'#f2edf5')+
+  dnd.steps.map(([q,a],i)=>{
+    const x=[202,365,560][i]
+    return text(x,117,q+'('+a+')',plum,16)+(i<2?right(x+62,x+110,117):'')
+  }).join('')+text(667,117,'+',ink,19)+leaf(738,117,dnd.result))
+
+// The deferred program is itself a result of the fused interpreter.
+save('defer',820,212,
+  text(82,54,'Rules')+right(135,660,54,'decide(read)')+leaf(738,54,dnd.result)+
+  text(397,77,'Answer each question now',ink,15,500)+divider+
+  text(82,158,'Rules')+right(135,317,158,'decide(later)')+
+  question(410,158,'Free',162,true)+right(503,660,158,'foldMap(read)')+leaf(738,158,dnd.result)+
+  text(226,181,'Lift the questions',ink,15,500)+text(582,181,'Answer them later',ink,15,500))
+
+// Every node in the finite tree retains a summary of its own subtree.
+function stats(rs) {
+  const missing = rs.filter(r=>r.result==='None').length
+  const questions = new Set(rs.flatMap(r=>r.steps.map((_,i)=>JSON.stringify(r.steps.slice(0,i))))).size
+  return 'Stats('+[questions,rs.length-missing,missing].join(', ')+')'
+}
+const children = ['true','false'].map(a=>base.filter(r=>r.steps[0][1]===a).map(r=>({...r,steps:r.steps.slice(1)})))
+captioned('annotations',256,'Keeping the fold at every node','Stats(questions, covered, missing)',
+  down(410,88,188,165,'true')+down(410,88,632,165,'false')+
+  [[410,45,base],[188,176,children[0]],[632,176,children[1]]].map(([x,y,rs])=>{
+    const field=rs[0].steps[0]?.[0]
+    return rect(x,y+18,194,95,'#f2edf5')+
+      (field?question(x,y,titles[field],155,true):leaf(x,y,rs[0].result))+
+      text(x,y+43,stats(rs),plum,16)
+  }).join(''))
 
 save('override',820,336,
   text(176,27,'Five rules',plum)+text(620,27,'Six rules',plum)+

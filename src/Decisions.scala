@@ -22,10 +22,9 @@ object Decisions:
         WriterT(ask(q).map(answer => (Vector[Step[Q, ?]](Step(q, answer)), answer)))
 
   /** Requires an exhaustive, duplicate-free domain for each reachable question. */
-  def traces[Q[_], A](tree: Free[Q, A])(using domain: Q ~> Finite): Vector[Path[Q, A]] =
-    val answers = new (Q ~> Vector):
+  def answers[Q[_]](using domain: Q ~> Finite): Q ~> Vector =
+    new (Q ~> Vector):
       def apply[X](q: Q[X]): Vector[X] = domain(q).values
-    tree.foldMap(explain(answers)).run.map((steps, result) => Path(steps, result))
 
   // --- Finite answer spaces and validated branches ---
 

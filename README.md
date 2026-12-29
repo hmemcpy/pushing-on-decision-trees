@@ -4,13 +4,13 @@ Nearly ten years ago I came across a blog post from Slack engineering called [*R
 
 [![Slack’s flowchart for deciding whether to notify a user about a message, including muted channels, thread subscriptions, Do Not Disturb and notification preferences](https://d34u8crftukxnk.cloudfront.net/slackpress/prod/sites/7/0_PV_09olld6K1l8jQ.png)](https://d34u8crftukxnk.cloudfront.net/slackpress/prod/sites/7/0_PV_09olld6K1l8jQ.png)
 
-At the time, Scala and recursion schemes were all the rage, and I thought this particular problem could be solved by `unfold`ing a tree from a "seed" (Slack's state/config) and then `fold`ing it into a decision - send or suppress the notification.`.
+At the time, Scala and recursion schemes were all the rage, and I thought this particular problem could be solved by `unfold`ing a tree from a "seed" (Slack's state/config) and then `fold`ing it into a decision - send or suppress the notification.
 
-Having seen a bunch of talks on recursion schemes, I felt this problem models particularly well as a decision tree, allowing unfolding (ana) and folding (cata) at the same time (hylo). But, I never got around to seeing it through.
+Having seen a bunch of talks on recursion schemes, I felt this problem models particularly well as a decision tree, allowing unfolding (ana) and folding (cata) at the same time (hylo). But I never got around to seeing it through.
 
 Nearly a decade since, nobody writes code anymore and Scala is on life support. But recently I stumbled upon the Slack flowchart again, and like a bad breakup without proper closure, I realized it was time to time travel to 2017 and finish what I'd started.
 
-Few disclaimers: I used AI (GPT Astra 6.3 with Gemini Neon checking the work) to model my ideas into the output below. This had several iterations and I ended up simplifying a lot from the initial version. I had it draft the initial README and rewrote 90% of it myself.
+A few disclaimers: I used AI (GPT Astra 6.3 with Gemini Neon checking the work) to model my ideas into the output below. This went through several iterations and I ended up simplifying a lot from the initial version. I had it draft the initial README and rewrote 90% of it myself.
 
 ## Before we start
 
@@ -19,7 +19,7 @@ This post assumes familiarity with Scala 3, type lambdas, GADTs, functors/monads
 * Rob Norris, [Pure Functional Database Programming with Fixpoint Types](https://www.youtube.com/watch?v=rBmx9NsNSXM)
 * Zainab Ali, [Exploring Decision Trees with Matryoshka](https://www.youtube.com/watch?v=TrPlVnoLxTI)
 
-Rob's talk was likely the introduction of Free/Cofree, Fixpoint types and recursive data structures to many developers. His ideas on "pushing types" to see an abstraction fall out is fully embraced here. Zainab's talk on modeling a feature extraction problem using decision trees directly maps to the implementation, as well as introducing many to recursion schemes for the first time. 
+Rob's talk was likely the introduction of Free/Cofree, Fixpoint types and recursive data structures to many developers. His idea of "pushing types" to see an abstraction fall out is fully embraced here. Zainab's talk on modeling a feature extraction problem using decision trees directly maps to the implementation, and introduced many to recursion schemes for the first time.
 
 ## Act I. Should I get a notification?
 

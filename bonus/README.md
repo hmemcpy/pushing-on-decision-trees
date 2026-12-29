@@ -4,11 +4,11 @@
 
 ## One more rule
 
-Take the five notification paths from the walkthrough. How many rules are missing under `dnd`? If I add the sixth rule, can I update that answer without going anywhere near the other half of the tree?
+Given the five Slack notification paths from the main walkthrough, we want to track how many rules are missing under each node and insert a sixth rule without touching the unaffected half of the tree.
 
-### Keep the forks
+### Materializing the forks
 
-The `WriterT` interpreter gave us every path. To reuse a subtree I'd like to get my hands on its children. Let's interpret a question into a little tree with one labelled edge per possible answer. Each edge leads to a leaf holding that answer.
+`WriterT[Vector, ...]` enumerates every path, but reusing subtrees requires explicit children at each fork. Interpreting a question into a one-level `Branch` pairs each finite answer with a leaf holding that answer; `program.foldMap(branch[Question])` then substitutes each leaf with the rest of the policy:
 
 ```scala
 type Fork[R] = Branch[Question, R]
@@ -19,20 +19,18 @@ val partial: Model = tabulate(program)
 assert(pathsToLeaves(partial) == program.traces)
 ```
 
-[`branch`](../src/Decisions.scala) uses the same `Finite` answers we used for enumeration. A `Branch` keeps the question and a `Vector[(X, R)]` of labelled children together. It knows how to `map` over the children. And what does `program.foldMap(branch[Question])` do with this little tree? It replaces each leaf with the rest of the policy. There's our leaf substitution from Act IV.
-
-`tabulate` wraps that `foldMap` in `Free.defer`. We can now inspect a single layer.
+[`branch`](../src/Decisions.scala) uses the same `Finite` interpreter as path enumeration. A `Branch` stores the question and a `Vector[(X, R)]` of labeled children with a `Functor` over `R`. `tabulate` wraps `foldMap` in `Free.defer`, and because `Fork` is a `Functor`, we can peel off one layer with `resume`:
 
 ```scala
 type L[R] = Either[Decision, Fork[R]]
 val first: L[Model] = partial.resume.swap
 ```
 
-Cats puts the result on the right, hence the `swap`. We can call `resume` here because we have a `Functor[Fork]`.
+(`swap` moves the leaf decision to `Left`, matching our `Layer` convention.)
 
-### Keep the answers, too
+### Caching summaries in `Cofree`
 
-Here's a fold I'd like to do just once.
+Counting questions, covered leaves, and holes is a single fold:
 
 ```scala
 case class Stats(questions: Int, covered: Int, missing: Int)
@@ -46,9 +44,7 @@ val statistics = Algebra[L, Stats] {
 }
 ```
 
-I get `Stats(6, 5, 2)`. What happened to the answer for `dnd`? I had to calculate it to get the answer for `muted`, and then I threw it away!
-
-Let's keep the summary **and** the layer I just folded. The layer is the whole `Either`, so even a missing rule gets a summary. That's `Cofree[L, Stats]`.
+A plain `cata` returns `Stats(6, 5, 2)` at the root and discards the intermediate summaries computed for every subtree. Pairing each node's summary with its folded layer `L` (including leaves, so missing rules get `Stats(0, 0, 1)`) gives `Cofree[L, Stats]`:
 
 ```scala
 type Annotated = Cofree[L, Stats]
@@ -60,9 +56,7 @@ val children: L[Annotated] = cached.tail.value
 
 ![Each node caches its Stats. Muted has six questions, five covered leaves and two holes. Its No child keeps the summary for DnD.](../docs/figures/annotations.svg)
 
-Remember the two piles? There's the one finished rule on the left and all four remaining rules on the right. Both holes are under `dnd`.
-
-[`annotate`](../src/Schemes.scala) folds the finite tree bottom up. It reads each child's `head` to compute the parent summary and stores the children themselves in `Eval.now`. We already did the work. We can even assemble the annotated tree directly, one rule at a time, using the very same algebra.
+[`annotate`](../src/Schemes.scala) folds bottom-up, computing each parent's `head` from its children's heads and storing the children in `Eval.now`. Using the same algebra as an `Embed`, we can also assemble and update the annotated tree incrementally:
 
 ```scala
 given statsEmbed: Embed[L, Annotated] = cachedEmbed(statistics)
@@ -72,26 +66,26 @@ val after = insert(original, overridePath).toOption.get
 // Stats(6, 5, 2) becomes Stats(7, 6, 2)
 ```
 
-[insert](../src/Decisions.scala) marks just the edge matching the next step of the path. [Edit](../src/Schemes.scala) lets a `hyloM` carry that work down and report changes on the way back up. The embedding recomputes five annotations, including the new leaves. The DnD-off subtree is still the very same object. Insert the rule again and we get the original root back.
+[`insert`](../src/Decisions.scala) marks only the edge matching the next step of the path, and [`Edit`](../src/Schemes.scala) drives a `hyloM` that descends only marked edges and rebuilds parents only if a child changed. Inserting `overridePath` recomputes five annotations while sharing the DnD-off subtree by reference; inserting the same path again returns the original root untouched.
 
-## Can an existing recursion scheme do that?
+## Comparing recursion schemes on pruning
 
-Let's try a slightly different edit. [The classifier](../src/Titanic.scala) grows a tree from labelled passengers, then replaces some of its branches with predictions. This time the seed contains the passengers and the questions we haven't asked yet. At each fork we choose a question by information gain and split the passengers by their answers.
+[The Titanic classifier](../src/Titanic.scala) trains a tree from labeled passengers by picking the highest information-gain question at each node, then prunes branches back into majority predictions.
 
-Instead of counting holes, we count training errors (`risk`) and leaves. How many extra errors would I make per leaf removed if I replaced this whole subtree with a single prediction? That's `alpha`. Each node caches the smallest such value anywhere in its subtree, including itself (`minAlpha`). If the threshold we're testing is lower, we can keep that whole subtree.
+Each node caches its training errors (`risk`), leaf count, per-removed-leaf pruning cost (`alpha`), and the minimum `alpha` anywhere in its subtree (`minAlpha`). Any subtree with `minAlpha` above the current threshold can be reused unchanged.
 
-Run `scala-cli run . -- --bonus` from the repository root. The four schemes in [BonusSchemes.scala](BonusSchemes.scala) use the [finite-tree versions of `cata` and `hylo`](../src/Schemes.scala). These traverse every edge with `Eval` for stack safety.
+Run `scala-cli run . -- --bonus` from the repository root. The four schemes in [BonusSchemes.scala](BonusSchemes.scala) use the `Eval`-trampolined `cata` and `hylo` from [Schemes.scala](../src/Schemes.scala).
 
-## If we need the old child, why not just keep it?
+### Paramorphism (`para`)
 
-Suppose we've already pruned the children of a node. For each child, we want either its pruned replacement or - if nothing changed - the original subtree. Which means our algebra needs access to both.
+A *paramorphism* folds bottom-up while giving the algebra both each child's original subtree and its folded result (`F[(T, R)]` as the layer):
 
 ```scala
 // cata    F[A]      => A
 // para    F[(T, A)] => A
 ```
 
-That's a *paramorphism*. To build one, use `F[(T, R)]` as the layer: project the tree, duplicate each child, keep one copy intact, and recurse into the other. In [`bottomUp`](BonusSchemes.scala), we lean on both halves of that pair for two very different reasons:
+[`bottomUp`](BonusSchemes.scala) uses both halves of the pair:
 
 ```scala
 // Calculate this node's cost from the original children.
@@ -101,24 +95,18 @@ val cost = forkCost(b.edges.map(_._2._1.head))
 val kids = b.map((old, pass) => pass.change.getOrElse(old))
 ```
 
-Sticking to the old costs matters. If we recalculated a parent's cost from the *pruned* children, collapsing a child could cascade into collapsing its parent too - turning what should be a single simultaneous pass into a chain reaction.
+Using the original children's costs keeps the pruning pass simultaneous - recalculating a parent's cost from already-pruned children would cascade collapses in a single pass.
 
-Now test `bottomUp` with a threshold of `-1`. The smallest pruning cost in our training tree is zero, so nothing can possibly be pruned. How many nodes do we need to visit to figure that out?
+The drawback shows up on a no-op threshold (`-1`, below the minimum cost of `0`): `para` visits all **140** nodes before returning the unchanged root, even though the root's `minAlpha` already rules out pruning in O(1).
 
-Our `para` visited **140** - every single node in the tree. Sure, it handed back the original root without rebuilding a thing, except we could have made that call in O(1) just by glancing at `minAlpha` on the root!
+### Apomorphism (`apo`) and Elgot algebras (`elgot`)
 
-## Who gets to say we're done?
-
-Look at that cached `minAlpha` on each node during Titanic pruning. The moment it exceeds our threshold, that entire subtree is dead weight - we want to hand it straight back, annotations and all, without descending a single level.
-
-An *apomorphism* lets a parent make that short-circuit decision for each of its children. Given a seed, produce a layer where every edge holds either a finished tree (`Left`) or another seed to keep unfolding (`Right`):
+To skip untouched subtrees top-down, an *apomorphism* lets a parent return either a finished subtree (`Left`) or a seed to keep unfolding (`Right`) for each edge:
 
 ```scala
 // apo
 S => F[Either[T, S]]
 ```
-
-Here both `S` and `T` happen to be `Annotated`, though the `Left`/`Right` tag still carries all the meaning - stop here versus keep going:
 
 ```scala
 val byEdge =
@@ -128,9 +116,9 @@ val byEdge =
   }
 ```
 
-`grow` either swaps the node for a leaf or exposes its existing layer. Notice that awkward `if skip(tree) then tree` guard right at the top: the root has no parent to make the edge decision for it, so we have to check it separately.
+Here `grow` either replaces the node with a leaf or exposes its existing layer. The root has no parent, so it still needs an explicit `if skip(tree)` guard.
 
-Now push the `Either` one step outward - outside the `F`. Suddenly the current node itself gets to decide whether to return immediately before even building a layer:
+Moving `Either` outside `F` gives an *Elgot coalgebra* (`S => Either[A, F[S]]`), letting each node decide for itself whether to return immediately before producing a layer:
 
 ```scala
 // Elgot
@@ -143,17 +131,15 @@ val byNode = elgot[L, Annotated, Annotated](tree) { t =>
 }(costEmbed.algebra)
 ```
 
-Turning that into a `hylo` takes three lines: use `Either[A, F[R]]` as the layer functor, fold `Left` with `identity`, and fold `Right` with our ordinary `F[A] => A` algebra. That's literally the entire [Elgot implementation](BonusSchemes.scala). (The [Haskell version](../haskell/src/Decisions.hs) pulls `elgot` straight out of `recursion-schemes`.)
+In [BonusSchemes.scala](BonusSchemes.scala), `elgot` is a 3-line `hylo` over `Either[A, F[R]]` (folding `Left` with `identity` and `Right` with the algebra). The [Haskell port](../haskell/src/Decisions.hs) uses `elgot` from `recursion-schemes` directly.
 
-For Titanic pruning, `elgot` is clean and direct - the cached `minAlpha` tells us upfront whether there's any work left in a subtree. Slack insertion is trickier: you might walk all the way down to a leaf before discovering you're re-inserting an identical path, and you *still* want the original root back untouched. That bottom-up `Option[T]` signal is what [`Edit`](../src/Schemes.scala) buys us.
+For Titanic pruning, `elgot` is ideal because `minAlpha` tells us upfront whether a subtree has work to do. Slack insertion is different: you may walk all the way to a leaf before discovering a duplicate path, and still want the original root back unchanged - which is what the bottom-up `Option[T]` in [`Edit`](../src/Schemes.scala) provides.
 
-The checks run all three alternatives against `pruneAt` on a no-op and across all nine pruning passes, verifying tree shape, questions, edge labels, predictions, costs, and reference equality (`eq`) on every skipped subtree.
+The checks compare `para`, `apo`, and `elgot` against `pruneAt` on a no-op and all nine pruning passes, checking shape, labels, predictions, costs, and reference identity (`eq`) on skipped subtrees.
 
-## How many questions did we ask?
+### Zygomorphism (`zygo`)
 
-There's a sneaky ambiguity in that question. Our Slack policy has six question nodes in total. If we walk each of the five covered paths once, how many answers do we end up supplying?
-
-We could enumerate all the paths and sum their lengths. Or notice something cleaner: every question node adds 1 to the length of *every* covered path passing through it. And conveniently, our `statistics` algebra already counts how many covered paths sit beneath each node!
+Our Slack policy has six question nodes, but walking each of the five covered paths once answers `1 + 3 + 3 + 4 + 5 = 16` questions. Since each question node adds 1 to the length of every covered path below it - and `statistics` already counts those covered paths - we can compute that total in one pass without enumerating paths:
 
 ```scala
 zygo[L, Model, Stats, Int](tree)(statistics) {
@@ -164,20 +150,18 @@ zygo[L, Model, Stats, Int](tree)(statistics) {
 }
 ```
 
-That gives us `16` (`1 + 3 + 3 + 4 + 5`). Holes contribute zero. (This weights every covered path equally; for real expected latency you'd weight each path by how often traffic actually hits it.)
+A *zygomorphism* runs an auxiliary fold alongside the main fold via a single `cata` over `(B, A)`: the auxiliary algebra sees only `B`, the main algebra sees `(B, A)`, and unlike `para` we don't retain the original child subtrees.
 
-That's a *zygomorphism*: a main fold that gets to read the results of an auxiliary fold at every step. In [BonusSchemes.scala](BonusSchemes.scala), it's just a single `cata` whose carrier is `(B, A)` - the auxiliary algebra sees only the `B`s, the main algebra sees both, and unlike `para` we don't have to keep the original child subtree around.
+## Backtracking search
 
-## What if we try every answer?
+When a question can have zero, one, or many valid answers, the same `unfoldProgram` loop handles backtracking search with `Question ~> LazyList`. See [From coloring a map to solving Sudoku](Sudoku.md) (checked under `--bonus`).
 
-So far, given a question, somebody has always been kind enough to supply the answer. What happens if all we know is that it could be a 2 or a 7? [From colouring a map to solving Sudoku](Sudoku.md) puts Akinator's loop to work on a search problem. The checks run with the same `--bonus` flag.
+## Things to try
 
-## A few things to try
-
-* `totalQuestions`'s auxiliary fold already counts holes. Update the main algebra to include `stats.missing` as well - the sum across all seven leaf depths should jump to `24`. Which two paths added `8`?
-* Instrument `grow` inside `compare`. On the first real pruning pass, how many calls do `apo` and `elgot` avoid compared to `bottomUp`? Count calls to `skip` separately too.
-* Write two different summary algebras that both return `Int`. How could you stop a tree built with one from being edited with the other? Try wrapping the annotation in an `opaque type` scoped to a class that owns the algebra.
-* Check out `TestEquality` in [the Haskell insertion code](../haskell/src/Decisions.hs). Our Scala code relies on closed question enums and canonical schema selectors having sensible equality. What evidence would you ask the compiler for if the question family were open?
+* Update `totalQuestions`'s main algebra to include `stats.missing` as well - the sum across all seven leaf depths should jump to `24`. Which two paths added `8`?
+* Instrument `grow` in `compare`. On the first pruning pass, how many calls do `apo` and `elgot` avoid compared to `bottomUp`? Count calls to `skip` separately.
+* Define two summary algebras both returning `Int`, and wrap the annotation in an `opaque type` scoped to a class owning the algebra so trees from one can't be edited with the other.
+* Look at `TestEquality` in [the Haskell insertion code](../haskell/src/Decisions.hs). Scala relies on closed question enums and canonical schema selectors having stable equality; what evidence would an open question family need?
 
 ## Further reading
 
@@ -189,22 +173,20 @@ So far, given a question, somebody has always been kind enough to supply the ans
 ## Running the other examples
 
 ```sh
-scala-cli run . -- --bonus          # guessing game checks, classifier, edits and Sudoku
-scala-cli run . -- --bonus --tables # also print the classifier's decision table
-scala-cli run . -- --play           # play the guessing game with y, n or ?
+scala-cli run . -- --bonus          # Akinator, Titanic, bonus schemes, and Sudoku
+scala-cli run . -- --bonus --tables # also print Titanic's pruned decision table
+scala-cli run . -- --play           # play Akinator with y, n, or ?
 ```
 
-[The guessing game](../src/Akinator.scala) chooses a question using [information gain](../src/Information.scala). The [map colouring and Sudoku walkthrough](Sudoku.md) explores what happens when we can try several answers.
+[Akinator](../src/Akinator.scala) selects questions by [information gain](../src/Information.scala).
 
-I used a [seven-column extract](../titanic-features.csv) of [Zainab's data](https://github.com/zainab-ali/titanic/blob/master/src/main/resources/original.csv) (her [README](https://github.com/zainab-ali/titanic#the-dataset) credits Vanderbilt). The extract drops names and post-event columns, combines family counts, and records whether a cabin was listed. See the [upstream project license](../TITANIC-LICENSE.txt). The dataset is fixed at 785 training, 262 validation, and 262 test rows. Out of ten pruned candidates, we picked the one with the highest validation accuracy, breaking ties in favor of fewer leaves.
+The Titanic classifier uses a [seven-column extract](../titanic-features.csv) of [Zainab's dataset](https://github.com/zainab-ali/titanic/blob/master/src/main/resources/original.csv) (her [README](https://github.com/zainab-ali/titanic#the-dataset) credits Vanderbilt; see the [upstream project license](../TITANIC-LICENSE.txt)). Names and post-event fields are omitted, family counts are combined, and cabin presence is a boolean. The split is fixed at 785 training, 262 validation, and 262 test rows; among ten pruned candidates, selection picks the highest validation accuracy and breaks ties in favor of fewer leaves:
 
 | Model | Leaves | Validation | Test |
 |---|---:|---:|---:|
 | Greedy | 89 | 200/262 | 206/262 |
 | Selected | 10 | 200/262 | 208/262 |
 
-Two extra correct predictions don't sound like much on paper. Under the hood, though, the two trees actually disagreed on 20 passengers - pruning fixed 11 mistakes and introduced nine. Even on the validation tie alone, I'd take the 10-leaf tree over the 89-leaf one.
+The two trees disagree on 20 test passengers (pruning fixes 11 mistakes and introduces 9). Caveats: this is a single split, 263 missing ages map to `Adult`, 2 missing ports map to `Southampton`, 12 leaves have zero training rows (inheriting parent majority while still counting toward the size penalty), and greedy splitting misses interactions where neither feature is informative alone.
 
-Keep in mind this is a single split with some real modeling choices baked in. The parser maps 263 missing ages to `Adult` and two missing ports to `Southampton`. Twelve leaves end up with zero training rows, inheriting their parent's majority label while still counting toward the size penalty. And greedy splitting always misses feature interactions where neither feature looks useful on its own.
-
-The ten paths of the selected classifier become the ten rows printed by `--bonus --tables`. The export agrees with the tree on all 324 possible passenger profiles.
+`--bonus --tables` exports the 10-leaf tree as a Decisions4s single-hit table that matches the tree across all 324 possible passenger profiles.

@@ -10,14 +10,16 @@ Having seen a bunch of talks on recursion schemes, I felt this problem models pa
 
 Nearly a decade since, nobody writes code anymore and Scala is on life support. But recently I stumbled upon the Slack flowchart again, and like a bad breakup without proper closure, I realized it was time to time travel to 2017 and finish what I'd started.
 
+Few disclaimers: I used AI (GPT Astra 6.3 with Gemini Neon checking the work) to model my ideas into the output below. This had several iterations and I ended up simplifying a lot from the initial version. I had it draft the initial README and rewrote 90% of it myself.
+
 ## Before we start
 
-This assumes comfort with Scala 3, Cats, and the ideas in two talks:
+This post assumes familiarity with Scala 3, type lambdas, GADTs, functors/monads and the Cats library, and these two talks:
 
 * Rob Norris, [Pure Functional Database Programming with Fixpoint Types](https://www.youtube.com/watch?v=rBmx9NsNSXM)
 * Zainab Ali, [Exploring Decision Trees with Matryoshka](https://www.youtube.com/watch?v=TrPlVnoLxTI)
 
-From Zainab we borrow unfolding and folding decision trees; from Rob, "pushing types" - starting concrete, abstracting over what varies, and checking what falls out. Types will be redefined as we go.
+Rob's talk was likely the introduction of Free/Cofree, Fixpoint types and recursive data structures to many developers. His ideas on "pushing types" to see an abstraction fall out is fully embraced here. Zainab's talk on modeling a feature extraction problem using decision trees directly maps to the implementation, as well as introducing many to recursion schemes for the first time. 
 
 ## Act I. Should I get a notification?
 

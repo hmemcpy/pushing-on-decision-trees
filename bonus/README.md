@@ -11,7 +11,7 @@ Take the five notification paths from the walkthrough. How many rules are missin
 The `WriterT` interpreter gave us every path. To reuse a subtree I'd like to get my hands on its children. Let's interpret a question into a little tree with one labelled edge per possible answer. Each edge leads to a leaf holding that answer.
 
 ```scala
-type Fork[R] = Branch[Fact, R]
+type Fork[R] = Branch[Question, R]
 type Decision = Option[Boolean]
 type Model = Free[Fork, Decision]
 
@@ -19,7 +19,7 @@ val partial: Model = tabulate(program)
 assert(pathsToLeaves(partial) == program.traces)
 ```
 
-[`branch`](../src/Decisions.scala) uses the same `Finite` answers we used for enumeration. A `Branch` keeps the question and a `Vector[(X, R)]` of labelled children together. It knows how to `map` over the children. And what does `program.foldMap(branch[Fact])` do with this little tree? It replaces each leaf with the rest of the policy. There's our leaf substitution from Act IV.
+[`branch`](../src/Decisions.scala) uses the same `Finite` answers we used for enumeration. A `Branch` keeps the question and a `Vector[(X, R)]` of labelled children together. It knows how to `map` over the children. And what does `program.foldMap(branch[Question])` do with this little tree? It replaces each leaf with the rest of the policy. There's our leaf substitution from Act IV.
 
 `tabulate` wraps that `foldMap` in `Free.defer`. We can now inspect a single layer.
 
@@ -67,7 +67,7 @@ Remember the two piles? There's the one finished rule on the left and all four r
 ```scala
 given statsEmbed: Embed[L, Annotated] = cachedEmbed(statistics)
 
-val original = compose[Fact, Boolean, Annotated](paths).toOption.get
+val original = compose[Question, Boolean, Annotated](paths).toOption.get
 val after = insert(original, overridePath).toOption.get
 // Stats(6, 5, 2) becomes Stats(7, 6, 2)
 ```

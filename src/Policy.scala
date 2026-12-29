@@ -3,7 +3,7 @@ import Decisions.{Error, Path, Step, unfoldProgram}
 
 /** Validate every rule up front. Split the remaining paths only as answers arrive. */
 object Policy:
-  type Rules[Q[_], A] = Vector[Path[Q, A]]
+  type Rules[Q[_], A] = List[Path[Q, A]]
 
   // At the first divergence two paths must take different arrows from the same diamond.
   // A pairwise check keeps validation independent of the unfold for these small policies.
@@ -24,11 +24,10 @@ object Policy:
   // Checked paths agree on the next question. Step keys need stable equality
   // and equal questions must have the same answer type, as with Schema selectors.
   private def step[Q[_], A](remaining: Rules[Q, A]): Free[Q, Either[Rules[Q, A], Option[A]]] =
-    remaining.headOption match
-      case None => Free.pure(Right(None))
-      case Some(rule) => rule.steps.headOption match
-        case None => Free.pure(Right(Some(rule.result)))
-        case Some(first) =>
-          val groups = remaining.groupMap(_.steps.head)(r => r.copy(steps = r.steps.tail))
-          val q = first.question
-          Free.liftF(q).map(answer => Left(groups.getOrElse(Step(q, answer), Vector.empty)))
+    remaining match
+      case Nil => Free.pure(Right(None))
+      case Path(Nil, result) :: _ => Free.pure(Right(Some(result)))
+      case Path(first :: _, _) :: _ =>
+        val groups = remaining.groupMap(_.steps.head)(r => r.copy(steps = r.steps.tail))
+        val q = first.question
+        Free.liftF(q).map(answer => Left(groups.getOrElse(Step(q, answer), Nil)))

@@ -53,62 +53,11 @@ case class Facts(
 )
 ```
 
-Take the last row. The channel isn't muted, I'm in Do Not Disturb and nobody's overridden it. Leave me alone.
+### What's the type of a question?
 
-![Follow No from Muted, Yes from In DnD and No from Override to Suppress.](docs/figures/path.svg)
+The first thing Slack wants to know is whether I've muted the channel. I can tell you that by looking at `facts.muted`. But I'd like to be able to write down the *question* before a message has even arrived.
 
-How would I write down just that one rule?
-
-### Follow the arrows
-
-Each diamond in the picture has a bunch of arrows coming out of it. To describe a step along a path I need the diamond and the arrow I took.
-
-In other words, `InDnD(true)` is one step. The last `No` in the picture answers the override question. The decision to suppress the notification comes *after* it.
-
-```scala
-enum Step:
-  case Muted(value: Boolean)
-  case InDnD(value: Boolean)
-  case OverrideDnD(value: Boolean)
-  case Channel(value: Preference)
-  case DirectMessage(value: Boolean)
-  case Mention(value: Boolean)
-
-import Step.*
-
-case class Rule(steps: Vector[Step], result: Boolean)
-
-val dndPath = Rule(
-  Vector(Muted(false), InDnD(true), OverrideDnD(false)),
-  false
-)
-```
-
-That last `false` is doing a very different job from the one immediately preceding it. Let's give it a name. And while we're at it, four of the five rows start with `Muted(false)`. I'd like to write that bit once.
-
-```scala
-val Send = true
-val Suppress = false
-val Root = Vector.empty[Step]
-
-extension (prefix: Vector[Step])
-  def ~(step: Step) = prefix :+ step
-  def ~>(result: Boolean) = Rule(prefix, result)
-
-val unmuted = Root ~ Muted(false)
-val inDnD = unmuted ~ InDnD(true)
-
-val mutedPath = Root ~ Muted(true) ~> Suppress
-val dndPath   = inDnD ~ OverrideDnD(false) ~> Suppress
-```
-
-So far so good. Now try putting these two rules in the same tree.
-
-### What's the type of `Muted`?
-
-Both rules start at the same diamond. I'd like to ask *once* whether the channel is muted, then follow the appropriate arrow. I have a `Muted(true)` and a `Muted(false)`. Where's the question?
-
-Well, `Muted.apply` is a perfectly good function from `Boolean` to `Step`. What I need is something I can give to the person who has the facts and get a `Boolean` **back**. And for `Channel` I'd better get a `Preference`.
+Most of the questions in my little table have a yes or no answer. And then there's that pesky channel preference. If I ask for it, I'd like to get back a `Preference`. Let's give the question a type parameter for the answer.
 
 ```scala
 enum Question[A]:
@@ -118,9 +67,29 @@ enum Question[A]:
   case Channel       extends Question[Preference]
   case DirectMessage extends Question[Boolean]
   case Mention       extends Question[Boolean]
+```
 
-case class Step[A](question: Question[A], answer: A)
+### Where do the arrows go?
 
+So far I have `Facts` (the state of the world) and a bunch of questions I can ask about it. How do I get from one question to the next?
+
+![Follow No from Muted, Yes from In DnD and No from Override to Suppress.](docs/figures/path.svg)
+
+Follow the “No” arrow out of `Muted` and I get to `InDnD`. Follow the “Yes” arrow out of `InDnD` and I get to `OverrideDnD`. So an arrow takes me from one question to another.
+
+Well, almost. Follow the “Yes” arrow out of `Muted` and I'm done. At any point in this tree I either have another question to ask or I've reached a decision.
+
+```scala
+enum Tree:
+  case Leaf(send: Boolean)
+  case Node[X](question: Question[X], next: X => Tree)
+```
+
+All the arrows coming out of a diamond are just *one function*. At `Muted` it's a `Boolean => Tree`, at `Channel` it's a `Preference => Tree`. I don't even have to know how many arrows there are.
+
+How do I follow one? I'll need to get an `X` out of my `Facts`.
+
+```scala
 def read[A](q: Question[A], facts: Facts): A = q match
   case Question.Muted         => facts.muted
   case Question.InDnD         => facts.dnd
@@ -128,11 +97,17 @@ def read[A](q: Question[A], facts: Facts): A = q match
   case Question.Channel       => facts.preference
   case Question.DirectMessage => facts.directMessage
   case Question.Mention       => facts.mention
+
+def decide(tree: Tree, facts: Facts): Boolean = tree match
+  case Tree.Leaf(send)    => send
+  case Tree.Node(q, next) => decide(next(read(q, facts)), facts)
 ```
 
-There's our GADT. `Step(Question.Channel, true)` won't compile. Great!
+There's our GADT earning its keep. Whatever type of answer `next` expects, `read(q, facts)` produces exactly that type.
 
 ### Haven't we met?
+
+Look at what I'm doing with `facts` in `decide`. I keep passing them around just so I can call `read`.
 
 Suppose I have the `Facts` for a particular message, but I won't let you see them. I'll answer any of the six questions, though. Have you lost any information?
 
@@ -200,7 +175,30 @@ Hang on, though. I've just paired `Question.Channel` with `preference` again. Di
 case Question.Channel => facts.preference
 ```
 
-All `Question.Channel` does is pick a field out of `Facts`. What if the question *was* the field selector?
+At this point I'd normally reach for a lens. I have a product type, `Facts`, and I'd like to focus on one of its fields. I don't need to update anything, though, so let's just look at the getter.
+
+```scala
+val getAnswer: Facts[Id] => Preference = _.preference
+```
+
+What happens if I want to get at the same field in `q`?
+
+```scala
+val getChannel: Facts[Question] => Question[Preference] = _.preference
+```
+
+Well, I've written `_.preference` twice. The only thing that changed is what I put in `F`.
+
+```scala
+def getPreference[F[_]](facts: Facts[F]): F[Preference] =
+  facts.preference
+```
+
+Apply `getPreference` to `facts` and I get the answer. Apply it to `q` and I get the question!
+
+And what do I do with that question? Pass it to `read`, which pattern matches on `Question.Channel` and calls `_.preference`. Which is the getter I had in the first place.
+
+What if the question *was* the getter? Let's abstract over `Preference` as well.
 
 ```scala
 trait Question[A]:
@@ -211,13 +209,17 @@ val channel = new Question[Preference]:
 
 val muted = new Question[Boolean]:
   def extract[F[_]](facts: Facts[F]) = facts.muted
+```
 
+Now fix a particular `Facts[F]`. I can answer *any* `Question[A]` by passing those facts to its getter.
+
+```scala
 def reader[F[_]](facts: Facts[F]): Question ~> F =
   new (Question ~> F):
     def apply[A](q: Question[A]): F[A] = q.extract(facts)
 ```
 
-The pattern match is gone. Give `reader` a particular `Facts[Id]` and we're back to the little `answer` function we started with. For any `A`, give me a `Question[A]` and I'll give you an `A`. Generalize `Id` to `F` and I'll give you an `F[A]`. That's our natural transformation, `Question ~> F`.
+For any `A`, give me a `Question[A]` and I'll give you an `F[A]`. There's our natural transformation, `Question ~> F`. Put `Id` back in and we have the little `answer` function we started with.
 
 For now assume we've filled in `q` with these selectors. We'll get rid of the remaining boilerplate later.
 
@@ -225,89 +227,26 @@ For now assume we've filled in `q` with these selectors. We'll get rid of the re
 val facts = Facts[Id](Preference.Mentions, false, true, false, false, false)
 val answer = reader(facts)
 
-assert(answer(q.preference) == facts.preference)
-assert(answer(q.muted)      == facts.muted)
+assert(q.preference.extract(facts) == facts.preference)
+assert(q.preference.extract(q)     == q.preference)
+assert(answer(q.muted)             == facts.muted)
 ```
 
-### Five rules
+### How much of Slack is left in the tree?
 
-Let's make `q.muted(false)` a path of length one. Now we can stick any two paths together. Grouping doesn't matter and sticking `Root` at either end changes nothing. That sounds suspiciously like a monoid. In fact it's just the one we already have for `Vector`.
+Now I'd like to do what Rob did in his talk and see how far I can generalize this thing.
 
-```scala
-import cats.Monoid
-import cats.syntax.semigroup.*
-
-type Prefix = Vector[Step[?]]
-case class Rule(steps: Prefix, result: Boolean)
-
-val Root: Prefix = Monoid[Prefix].empty
-
-extension [A](question: Question[A])
-  def apply(answer: A): Prefix = Vector(Step(question, answer))
-
-extension (prefix: Prefix)
-  def ~(suffix: Prefix): Prefix = prefix |+| suffix
-  def ~(rule: Rule): Rule = rule.copy(steps = prefix ~ rule.steps)
-  def ~>(result: Boolean): Rule = Rule(prefix, result)
-```
-
-Read `~` as “and then”. The `~>` on the right supplies the outcome. If you've used [scodec's `~>`](https://github.com/scodec/scodec/blob/v2.3.3/shared/src/main/scala/scodec/Codec.scala#L169-L177), the result comes from the right there too. Here we keep all the steps on the left. In a *type* like `Question ~> Id` it's still Cats' natural transformation.
-
-```scala
-import Preference.*
-
-val unmuted      = Root ~ q.muted(false)
-val inDnD        = unmuted ~ q.dnd(true)
-val preference   = unmuted ~ q.dnd(false)
-val mentionsOnly = preference ~ q.preference(Mentions)
-
-val sendEverything = q.preference(Everything) ~> Send
-
-val paths = Vector(
-  Root         ~ q.muted(true) ~> Suppress,
-  inDnD        ~ q.overrideDnD(false) ~> Suppress,
-  preference   ~ sendEverything,
-  mentionsOnly ~ q.directMessage(true) ~> Send,
-  mentionsOnly ~ q.directMessage(false) ~ q.mention(true) ~> Send
-)
-```
-
-Why the second `~`? I've already given `sendEverything` an answer. I'd like to reuse that rule anywhere I happen to arrive at the channel preferences. Prepending a path to a finished rule leaves its answer alone. That's a *left monoid action*. We'll get some mileage out of it shortly.
-
-## Act II. Where's the tree?
-
-Let's go back to our two rules. I'm looking at the `muted` diamond. If the answer is `true`, I'm done. If it's `false`, I have another question. What do I put at a node?
-
-```scala
-enum Tree:
-  case Leaf(send: Boolean)
-  case Node[X](question: Question[X], next: X => Tree)
-```
-
-The arrows are a function! I don't even have to know how many there are. Give me the answer to *this* question and I'll tell you where to go next.
-
-There's a small problem. Follow `muted(false)`, `dnd(true)`, `overrideDnD(true)` in our five rules. Should I get a notification?
-
-I have absolutely no idea. I haven't written that rule yet. Returning `false` would be making a decision on my behalf.
-
-![With DnD on, an override leads to an uncovered leaf, None. No override leads to a deliberate Some(false).](docs/figures/fork.svg)
-
-I could change `Leaf` to hold an `Option[Boolean]`. But why does the tree care what I put in a leaf? Let's do what Rob does and abstract over the thing that changes.
+Let's start with the `Boolean`. It appears in exactly one place, the leaf. Nothing in `Node` depends on what I eventually decide, so let's abstract over the result.
 
 ```scala
 enum Tree[A]:
   case Leaf(value: A)
   case Node[A, X](question: Question[X], next: X => Tree[A]) extends Tree[A]
-
-val suppress: Tree[Option[Boolean]] = Tree.Leaf(Some(false))
-val missing:  Tree[Option[Boolean]] = Tree.Leaf(None)
 ```
 
-There are two types in `Node` now. `X` is the answer to *this question*. `A` is the result of *the whole tree*. Ask about the channel preference and `X` is a `Preference`. Ask whether I'm muted and it's a `Boolean`. Either way I'm still waiting for an `Option[Boolean]` at the end.
+Incidentally, the two type parameters in `Node` have very different jobs. `X` is the answer to *this particular question*. It might be a `Boolean` or a `Preference`. `A` is the result of *the whole tree* and stays the same all the way down.
 
-What else does `Tree` know about Slack?
-
-Well, `Question[X]` knows how to pick a field out of my notification settings. Does `Node` ever do that? All it cares about is that whatever I get back from the question is something I can pass to `next`. So let's keep the `X` and abstract over `Question`.
+Just one Slack type left, `Question`. We went to all that trouble to turn it into a getter, and the tree never once calls `extract`! All it needs is for the answer type of the question to agree with the argument to `next`.
 
 ```scala
 enum Tree[Q[_], A]:
@@ -315,14 +254,106 @@ enum Tree[Q[_], A]:
   case Node[Q[_], A, X](question: Q[X], next: X => Tree[Q, A])
       extends Tree[Q, A]
 
-type Notifications = Tree[Question, Option[Boolean]]
+type Notifications = Tree[Question, Boolean]
+```
+
+That's it as far as the domain is concerned. Put `Question` and `Boolean` back in and we have the tree we started with.
+
+And what happened to `decide`?
+
+```scala
+def decide[Q[_], A](tree: Tree[Q, A])(answer: Q ~> Id): A = tree match
+  case Tree.Leaf(a)       => a
+  case Tree.Node(q, next) => decide(next(answer(q)))(answer)
+```
+
+`Facts` disappeared. I can give you a tree and you can walk it just by supplying a way to answer the questions.
+
+## Act II. How do I build one?
+
+I seem to have written an interpreter for a tree I don't have yet.
+
+I could start with `Node(q.muted, ...)` and fill in the body of the function, then do the same for `q.dnd` and so on. Which is a rather elaborate way of writing those nested `if`s I was trying to avoid in the first place.
+
+What I *do* have are the five rows in the table. Each one describes a single path through the tree. Let's see if I can build the tree out of those.
+
+### One path
+
+Take the last row. The channel isn't muted, I'm in Do Not Disturb and nobody's overridden it. Leave me alone.
+
+At each `Node` I have a function telling me where *every* answer leads. For a single path I only want to write down one of those arrows. Let's start with the questions.
+
+```scala
+List(q.muted, q.dnd, q.overrideDnD)
+```
+
+Which way did I go at `overrideDnD`? Ah. I've written down all the diamonds and left out the arrows :)
+
+```scala
+List(q.muted -> false, q.dnd -> true, q.overrideDnD -> false)
+```
+
+Unfortunately, I can also write `q.preference -> true`. As far as `->` is concerned the two types are completely unrelated. We already solved this problem in `Node`! Use the same type parameter for the answer as we did for the question.
+
+```scala
+case class Step[A](question: Question[A], answer: A)
+
+extension [A](question: Question[A])
+  def apply(answer: A): Step[A] = Step(question, answer)
+```
+
+Now `q.preference(Preference.Mentions)` compiles and `q.preference(true)` doesn't. And look at these two expressions side by side.
+
+```scala
+q.muted(false)   // Step[Boolean]
+answer(q.muted)  // Boolean
+```
+
+The first one specifies the “No” arrow out of `muted`. The second one tells me which arrow to follow for a particular message.
+
+### Five rules
+
+Four of the five paths start with `q.muted(false)`. Let's write that bit once. The answer type can change from one step to the next, hence the `?`.
+
+```scala
+val unmuted: List[Step[?]] = List(q.muted(false))
+val inDnD = unmuted :+ q.dnd(true)
+```
+
+One more arrow and I'm at the bottom of the diagram. What turns this path into a rule? A decision.
+
+```scala
+case class Rule(steps: List[Step[?]], result: Boolean)
+
+val Send = true
+val Suppress = false
+
+val dndPath = Rule(inDnD :+ q.overrideDnD(false), Suppress)
+```
+
+And the rest pretty much write themselves.
+
+```scala
+import Preference.*
+
+val preference   = unmuted :+ q.dnd(false)
+val mentionsOnly = preference :+ q.preference(Mentions)
+val everything   = q.preference(Everything)
+
+val paths = List(
+  Rule(List(q.muted(true)), Suppress),
+  dndPath,
+  Rule(preference :+ everything, Send),
+  Rule(mentionsOnly :+ q.directMessage(true), Send),
+  Rule(mentionsOnly ++ List(q.directMessage(false), q.mention(true)), Send)
+)
 ```
 
 ### Where's the recursion?
 
-There's one more thing we can abstract over. It's a little easier to see if we actually try to build the tree.
+There's still one very concrete type in the definition of `Tree`. It's a little easier to spot if we actually try to build one.
 
-Let's do this by hand. All five paths start with `muted`. Put the paths starting with `muted(true)` in one pile and those starting with `muted(false)` in another. Cross the first step off every path.
+Let's do this by hand. All five paths start with `muted`. Put the paths starting with `q.muted(true)` in one pile and those starting with `q.muted(false)` in another. Cross the first step off every path.
 
 What's left in the first pile? A single rule with no more steps and an answer, `Suppress`. In the second pile I have four rules, all of which now start with `dnd`.
 
@@ -346,11 +377,11 @@ For five distinct rules that's ten pairs to check up front. In the runnable vers
 I'd like to write just the bit that splits the pile. Let's try it for `muted`.
 
 ```scala
-type Seed = Vector[Rule]
+type Seed = List[Rule]
 
 def afterMuted(answer: Boolean): Seed =
   paths.collect {
-    case Rule(head +: rest, result) if head == Step(q.muted, answer) =>
+    case Rule(head :: rest, result) if head == q.muted(answer) =>
       Rule(rest, result)
   }
 
@@ -360,11 +391,11 @@ assert(afterMuted(false).size == 4)
 Can I stick `afterMuted` in `Node(q.muted, afterMuted)`?
 
 ```scala
-// required: Boolean => Tree[Question, Option[Boolean]]
-// found:    Boolean => Vector[Rule]
+// required: Boolean => Tree[Question, Boolean]
+// found:    Boolean => List[Rule]
 ```
 
-Didn't we just give `Tree` a type parameter for this? Try `Tree[Question, Vector[Rule]]`. That puts the rules in the *leaves*. I'm still on the hook for a tree after every answer!
+Changing `A` to `List[Rule]` gives me a tree with lists of rules in the leaves. I'd like to put those lists where `Tree[Q, A]` appears on the right-hand side of the arrow.
 
 This is the bit I remember from Rob's talk. In his [`Prof` to `ProfF` example](https://github.com/tpolecat/cofree/blob/afe11f23ab5d11b94c180347b47ddfd3c59b6c85/tut/slides.html#L243-L255) the recursive occurrence was in `students: List[Prof]`. He put a type parameter there instead. Ours is hiding in the return type of `next`.
 
@@ -379,6 +410,12 @@ enum TreeF[Q[_], A, R]:
 ```
 
 There's no `TreeF` inside `next` anymore. I can finally describe the first fork and stop there.
+
+One detail about our five rules. The only rule starting with `inDnD` has `overrideDnD = false`. If I split that pile in two, one side has a rule with no steps left and the other has no rules at all.
+
+![No override leads to a finished rule, Some(false). An override leaves an empty pile, None.](docs/figures/fork.svg)
+
+I'd like to preserve that distinction. Since we've already abstracted over the result, I can just pick `Option[Boolean]` for `A`.
 
 ```scala
 type Decision = Option[Boolean]
@@ -421,20 +458,19 @@ import higherkindness.droste.{Algebra, Coalgebra, scheme}
 
 // The rules have been checked. All paths here agree on the next question, if any.
 val grow = Coalgebra[NotificationF, Seed] { remaining =>
-  remaining.headOption match
-    case None => Leaf(None)
-    case Some(rule) => rule.steps.headOption match
-      case None => Leaf(Some(rule.result))
-      case Some(first) =>
-        val groups = remaining.groupMap(_.steps.head)(r => r.copy(steps = r.steps.tail))
-        val q = first.question
-        Node(q, answer => groups.getOrElse(Step(q, answer), Vector.empty))
+  remaining match
+    case Nil => Leaf(None)
+    case Rule(Nil, result) :: _ => Leaf(Some(result))
+    case Rule(first :: _, _) :: _ =>
+      val groups = remaining.groupMap(_.steps.head)(r => r.copy(steps = r.steps.tail))
+      val q = first.question
+      Node(q, answer => groups.getOrElse(Step(q, answer), Nil))
 }
 ```
 
 I'm using `Step` as a map key here. For this to work, the questions and answers need stable equality and hash codes. We use the *same* selector from `q` everywhere and our answers are Booleans and enum cases. Two freshly allocated functions that happen to select the same field wouldn't do.
 
-Those two `None`s are worth a second look. An empty **pile** means I took an arrow for which nobody wrote a rule. An empty **path** means I matched a rule all the way to the end.
+Notice how the two cases from the override example fall out of the pattern match. `Nil` is an empty pile. `Rule(Nil, result) :: _` is a finished rule.
 
 I'd like to take each of those smaller piles and do the same thing again. How do I apply a function to whatever's sitting in `R`? Well, there's only one place it can be.
 
@@ -460,9 +496,7 @@ Remember those two piles? `grow` splits the rules once. `ana` says “do the sam
 
 ### Fold the tree into a decision (`cata`)
 
-Now, am I getting a notification?
-
-Suppose I'm at `muted`. If you give me the facts I can tell you which arrow to follow. And if that arrow already gives me a `Decision`, I'm done. What would it take to make `next` a `Boolean => Decision`?
+Remember the recursive call in `decide`? We took `next(answer(q))`, got a subtree and called `decide` on it. What if `next` already gave me the decision for that subtree?
 
 ```scala
 def select(read: Question ~> Id) = Algebra[NotificationF, Decision] {
@@ -544,18 +578,18 @@ One wrinkle. Holding on to the result of `ana` keeps the first split, but a func
 
 I got `Some(false)`. Was I muted? Was it Do Not Disturb? Did Slack get as far as checking whether I was mentioned?
 
-I knew the answer a minute ago, when I was following the arrows. Let's write down each question and the answer I gave it.
+Remember `q.muted(false)`? I used it to specify which arrow to take. Now that I have the actual answer, `q.muted(read(q.muted))` tells me which arrow I *took*. Let's hang on to it.
 
 ```scala
 import cats.data.Writer
 
-type Trace[A] = Writer[Vector[Step[?]], A]
+type Trace[A] = Writer[List[Step[?]], A]
 
 def explain(read: Question ~> Id): Question ~> Trace =
   new (Question ~> Trace):
     def apply[A](q: Question[A]): Trace[A] =
       val answer = read(q)
-      Writer(Vector[Step[?]](Step(q, answer)), answer)
+      Writer(List[Step[?]](q(answer)), answer)
 ```
 
 Can I pass `explain(read)` to `select`?
@@ -595,8 +629,8 @@ def decide[F[_]: Monad](ask: Question ~> F): F[Decision] =
 
 assert(decide(read) == Some(false))
 val (steps, decision) = decide(explain(read)).run
-// muted(false), dnd(true), overrideDnD(false)
-// Some(false)
+assert(steps == List(q.muted(false), q.dnd(true), q.overrideDnD(false)))
+assert(decision == Some(false))
 ```
 
 ![The same DnD path interpreted with Id returns Suppress. Writer also keeps the three steps that produced it.](docs/figures/explain.svg)
@@ -604,10 +638,10 @@ val (steps, decision) = decide(explain(read)).run
 Wait a minute.
 
 ```scala
-assert(decision.map(b => Rule(steps, b)) == Some(inDnD ~ q.overrideDnD(false) ~> Suppress))
+assert(decision.map(b => Rule(steps, b)) == Some(dndPath))
 ```
 
-For a covered path, the output of my interpreter gives me back the very rule I gave the tree builder! Even the monoid `Writer` used to put the log together is the one we used to compose the path.
+For a covered path, the output of my interpreter gives me back the very rule I gave the tree builder! `Writer` has been concatenating single-element lists of steps for me.
 
 If looking up a setting requires a trip to the database, I can put the lookups in a `Facts[IO]` and call `decide(reader(lookups))` to get an `IO[Decision]`. A muted channel still only runs the lookup for `muted`.
 
@@ -643,13 +677,13 @@ import cats.Functor
 import cats.data.WriterT
 import cats.syntax.functor.*
 
-type Log = Vector[Step[?]]
+type Log = List[Step[?]]
 type Traced[F[_]] = [A] =>> WriterT[F, Log, A]
 
 def explain[F[_]: Functor](ask: Question ~> F): Question ~> Traced[F] =
   new (Question ~> Traced[F]):
     def apply[A](q: Question[A]): Traced[F][A] =
-      WriterT(ask(q).map(a => (Vector[Step[?]](Step(q, a)), a)))
+      WriterT(ask(q).map(a => (List[Step[?]](q(a)), a)))
 ```
 
 Put `Id` back in and we're exactly where we started. Put `Vector` in and we get a separate log for every possible way through the tree.
@@ -668,10 +702,10 @@ Five rules, seven leaves. One of the two holes is the DnD override we ran into e
 
 The first hole accounts for eight possible snapshots of `Facts`. I still have two choices each for `preference`, `directMessage` and `mention`. The second accounts for two, since nobody asked about `overrideDnD`. Ten out of 64.
 
-Remember `sendEverything`?
+We already have the step for a channel whose preference is `Everything`. Let's reuse it on the other side of the DnD override.
 
 ```scala
-val overridePath = inDnD ~ q.overrideDnD(true) ~ sendEverything
+val overridePath = Rule(inDnD :+ q.overrideDnD(true) :+ everything, Send)
 val revised = paths :+ overridePath
 ```
 
@@ -696,13 +730,13 @@ Facts[UnaryTest]  // one row's input tests
 
 As it happens, that's exactly how [Decisions4s](https://business4s.org/decisions4s/docs/) models the inputs to a decision table. And it can take care of that bit of boilerplate I conveniently glossed over earlier.
 
-Add `derives HKD` to `Facts`. Now `construct` hands us a typed field selector for every field. Wrap each one once, so paths referring to the same question share a single selector. Our little `Schema` does this for any such record. In the Scala example I call the resulting question type `Fact`.
+Add `derives HKD` to `Facts`. Now `construct` hands us a typed field selector for every field. Wrap each one once, so paths referring to the same question share a single selector. Our little `Schema` does this for any such record.
 
 ```scala
 val schema = new Schema[Facts]
-export schema.{Question as Fact, questions as q, reader, fields}
+export schema.{Question, questions as q, reader, fields}
 
-given (Fact ~> Finite) =
+given (Question ~> Finite) =
   reader(HKD.gatherGivens[Facts, Finite])
 ```
 
@@ -855,14 +889,13 @@ Remember the two piles? All I need from `grow` is one step. Either I'm done with
 
 ```scala
 def step(remaining: Seed): Program[Either[Seed, Decision]] =
-  remaining.headOption match
-    case None => Free.pure(Right(None))
-    case Some(rule) => rule.steps.headOption match
-      case None => Free.pure(Right(Some(rule.result)))
-      case Some(first) =>
-        val groups = remaining.groupMap(_.steps.head)(r => r.copy(steps = r.steps.tail))
-        val q = first.question
-        Free.liftF(q).map(answer => Left(groups.getOrElse(Step(q, answer), Vector.empty)))
+  remaining match
+    case Nil => Free.pure(Right(None))
+    case Rule(Nil, result) :: _ => Free.pure(Right(Some(result)))
+    case Rule(first :: _, _) :: _ =>
+      val groups = remaining.groupMap(_.steps.head)(r => r.copy(steps = r.steps.tail))
+      val q = first.question
+      Free.liftF(q).map(answer => Left(groups.getOrElse(Step(q, answer), Nil)))
 ```
 
 `Seed => Program[Either[Seed, Decision]]`. I know this one too. It's the argument to `tailRecM`.
@@ -908,14 +941,14 @@ Remember the sixth rule? I'd like to know how many holes are left under each que
 
 ## Running it
 
-Once `Tree` takes a `Q` and an `A`, there's no reason to hardcode Slack into the steps and rules either. Here's how the earlier examples line up with the runnable code, where the selectors are called `Fact`.
+Once `Tree` takes a `Q` and an `A`, there's no reason to hardcode Slack into the steps and rules either. Here's how the earlier examples line up with the runnable code.
 
 ```scala
 case class Step[Q[_], X](question: Q[X], answer: X)
-case class Path[Q[_], A](steps: Vector[Step[Q, ?]], result: A)
-type Rule = Path[Fact, Boolean]
+case class Path[Q[_], A](steps: List[Step[Q, ?]], result: A)
+type Rule = Path[Question, Boolean]
 
-val checked = Policy.checked(paths)  // Either[Error, Free[Fact, Option[Boolean]]]
+val checked = Policy.checked(paths)  // Either[Error, Free[Question, Option[Boolean]]]
 checked.map(_.foldMap(read))        // Right(Some(false))
 ```
 

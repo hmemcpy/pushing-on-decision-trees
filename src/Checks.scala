@@ -45,14 +45,14 @@ object Checks:
     val ask = Free.liftF[Probe, Int](Probe.Number)
     assert(ask.foldMap(answer(2)) == 2 && run(tabulate(ask))(answer(2)).isLeft)
 
-    val path = Path(Vector[Step[Probe, ?]](Step(Probe.Number, 0)), "covered")
-    val tree = compose[Probe, String, PartialTree[Probe, String]](Vector(path)).toOption.get
+    val path = Path(List[Step[Probe, ?]](Step(Probe.Number, 0)), "covered")
+    val tree = compose[Probe, String, PartialTree[Probe, String]](List(path)).toOption.get
     assert(run(tree)(answer(0)) == Right(Some("covered")))
     assert(run(tree)(answer(1)) == Right(None))
     assert(run(tree)(answer(2)).isLeft)
     assert(Branch.checked(Probe.Number, Vector(0 -> 1, 2 -> 3)) == Left(Error.OutsideDomain))
-    assert(compose[Probe, Int, PartialTree[Probe, Int]](Vector(Path(Vector[Step[Probe, ?]](Step(Probe.Number, 2)), 1))).isLeft)
-    assert(compose[Probe, Int, PartialTree[Probe, Int]](Vector.empty).exists(t => run(t)(answer(0)) == Right(None)))
+    assert(compose[Probe, Int, PartialTree[Probe, Int]](List(Path(List[Step[Probe, ?]](Step(Probe.Number, 2)), 1))).isLeft)
+    assert(compose[Probe, Int, PartialTree[Probe, Int]](Nil).exists(t => run(t)(answer(0)) == Right(None)))
 
     // 3. Visiting every leaf preserves holes. Exporting a partial policy drops only the outer None.
     assert(pathsToLeaves(tree).map(_.result) == Vector(Some("covered"), None))
@@ -110,8 +110,8 @@ object Checks:
     assert(seeds == 2 && transitions == 2 * depth)
 
     // 3. Deep policy composition, idempotent re-insertion, and path recovery.
-    val path = Path(Vector.fill[Step[Probe, ?]](depth)(Step(Probe.Number, 0)), 7)
-    val policy = compose[Probe, Int, PartialTree[Probe, Int]](Vector(path)).toOption.get
+    val path = Path(List.fill[Step[Probe, ?]](depth)(Step(Probe.Number, 0)), 7)
+    val policy = compose[Probe, Int, PartialTree[Probe, Int]](List(path)).toOption.get
     assert(run(policy)(answer(0)) == Right(Some(7)))
     assert(insert(policy, path).exists(_ eq policy))
     assert(pathsOf(policy) == Vector(path))

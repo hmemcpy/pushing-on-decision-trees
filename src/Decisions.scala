@@ -11,15 +11,15 @@ object Decisions:
   // --- Tracing ---
 
   final case class Step[Q[_], X](question: Q[X], answer: X)
-  final case class Path[Q[_], A](steps: Vector[Step[Q, ?]], result: A)
+  final case class Path[Q[_], A](steps: List[Step[Q, ?]], result: A)
 
-  type Trace[Q[_], F[_]] = [A] =>> WriterT[F, Vector[Step[Q, ?]], A]
+  type Trace[Q[_], F[_]] = [A] =>> WriterT[F, List[Step[Q, ?]], A]
 
   /** With Id this is Writer. With Vector we get one log per possible outcome. */
   def explain[Q[_], F[_]: Functor](ask: Q ~> F): Q ~> Trace[Q, F] =
     new (Q ~> Trace[Q, F]):
       def apply[A](q: Q[A]): Trace[Q, F][A] =
-        WriterT(ask(q).map(answer => (Vector[Step[Q, ?]](Step(q, answer)), answer)))
+        WriterT(ask(q).map(answer => (List[Step[Q, ?]](Step(q, answer)), answer)))
 
   /** Requires an exhaustive, duplicate-free domain for each reachable question. */
   def answers[Q[_]](using domain: Q ~> Finite): Q ~> Vector =
@@ -182,7 +182,7 @@ object Decisions:
         }
         Right(Edit.Descend(Right(marked)))
 
-    edit[L, T, Steps, Error](tree, path.steps.toList) { (current, steps) =>
+    edit[L, T, Steps, Error](tree, path.steps) { (current, steps) =>
       (p.coalgebra(current), steps) match
         case (Left(None), Nil) => Right(Edit.Replace(Left(Some(path.result))))
         case (Left(None), first :: rest) =>
@@ -194,7 +194,7 @@ object Decisions:
         case (Right(b), first :: rest) => descend(b, first, rest)
     }
 
-  def compose[Q[_], A, T](paths: Vector[Path[Q, A]])(
+  def compose[Q[_], A, T](paths: List[Path[Q, A]])(
       using space: Q ~> Finite,
       p: Project[[R] =>> Layer[Q, Option[A], R], T],
       e: Embed[[R] =>> Layer[Q, Option[A], R], T]
@@ -214,8 +214,8 @@ object Decisions:
   def collectPaths[Q[_], V, A](leaf: V => Vector[A]): Algebra[[R] =>> Layer[Q, V, R], Vector[Path[Q, A]]] =
     type L[R] = Layer[Q, V, R]
     Algebra[L, Vector[Path[Q, A]]] {
-      case Left(value) => leaf(value).map(a => Path(Vector.empty, a))
+      case Left(value) => leaf(value).map(a => Path[Q, A](Nil, a))
       case Right(b) => b.edges.flatMap { (answer, paths) =>
-        paths.map(p => p.copy(steps = Step(b.question, answer) +: p.steps))
+        paths.map(p => p.copy(steps = Step(b.question, answer) :: p.steps))
       }
     }

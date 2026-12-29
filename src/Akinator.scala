@@ -196,13 +196,12 @@ object Akinator:
     assert(total == 1 + (allGuessPaths.size - 1) / 2 * 3)
 
     for path <- allGuessPaths do
-      var i = 0
+      val steps = path.steps.iterator
       val replay = new (Question ~> Id):
         def apply[X](q: Question[X]): X = q match
           case Question.Observe(_) =>
-            val recorded = path.steps(i)
+            val recorded = steps.next()
             assert(recorded.question == q)
-            i += 1
             recorded.answer match
               case a: Answer => a
               case _ => sys.error("Invalid recorded answer")
